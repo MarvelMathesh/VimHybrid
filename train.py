@@ -1,9 +1,17 @@
-# Complete training script for the VimHybrid hierarchical classifier.
+"""VimHybrid training script.
 
-import os, sys, math, time, json, random, copy, warnings, contextlib
-from pathlib import Path
-from collections import Counter, OrderedDict
-warnings.filterwarnings("ignore")
+Usage:
+    python train.py
+    python train.py --resume
+    python train.py --epochs 60 --work_dir ./custom_runs
+"""
+import os
+import math
+import time
+import random
+import argparse
+import contextlib
+from collections import OrderedDict
 
 import numpy as np
 import pandas as pd
@@ -11,43 +19,32 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
-from PIL import Image, ImageFile
-ImageFile.LOAD_TRUNCATED_IMAGES = True
 from tqdm.auto import tqdm
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
-from sklearn.model_selection import StratifiedShuffleSplit
-from sklearn.metrics import (accuracy_score, f1_score, roc_auc_score,
-                             confusion_matrix, classification_report,
-                             balanced_accuracy_score, roc_curve)
+from sklearn.metrics import (
+    accuracy_score, f1_score, roc_auc_score,
+    confusion_matrix, classification_report, balanced_accuracy_score,
+)
 
-# ---- environment flags ----
-ON_KAGGLE = os.path.exists("/kaggle/input")
-SMOKE = bool(int(os.environ.get("SMOKE", "0"))) or (not ON_KAGGLE and not torch.cuda.is_available())
+from vimhybrid import (
+    VimHybridConfig, VimHybrid, MAMBA3_OK,
+    HierarchicalFocalLoss, HierarchyConsistencyLoss, MixupTransform,
+    VirtualOutlierSynthesis,
+    KNNScorer, MahalanobisScorer,
+    calibrate_threshold, predict_hierarchical, ModelEMA, compute_energy,
+)
+from vimhybrid.data import build_dataloaders, VimHybridDataset
+
+import warnings
+warnings.filterwarnings("ignore")
+
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"ON_KAGGLE = {ON_KAGGLE}")
-print(f"SMOKE     = {SMOKE}")
-print(f"Device    = {DEVICE}")
-if torch.cuda.is_available():
-    print(f"Capability = {torch.cuda.get_device_capability(0)}  |  Name = {torch.cuda.get_device_name(0)}")
-print(f"torch     = {torch.__version__}")
-
-# ---- mamba-3 SISO import ----
-try:
-    from mamba_ssm import Mamba3
-    MAMBA3_OK = True
-    print("Mamba3 (SISO Triton) imported OK")
-except Exception as e:
-    MAMBA3_OK = False
-    print("Mamba3 NOT available -> reference PyTorch SSM will be used:", e)
-
 USE_BF16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-print(f"USE_BF16  = {USE_BF16}")
 
-# ---- determinism ----
+
 def seed_everything(seed: int = 42):
     random.seed(seed); np.random.seed(seed)
     torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
@@ -55,994 +52,521 @@ def seed_everything(seed: int = 42):
     torch.backends.cudnn.deterministic = True
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-seed_everything(42)
-
-# ---- Resolve dataset paths ----
-DATA_ROOT = "./Military and Civilian Vehicles Classification"
-
-assert os.path.isdir(os.path.join(DATA_ROOT, "Images")), f"Could not find dataset root at {DATA_ROOT}"
-IMG_DIR   = os.path.join(DATA_ROOT, "Images")
-CSV_DIR   = os.path.join(DATA_ROOT, "Labels", "CSV Format")
-TRAIN_CSV = os.path.join(CSV_DIR, "train_labels.csv")
-TEST_CSV  = os.path.join(CSV_DIR, "test_labels.csv")
-
-WORK_DIR = "./vimhybrid_runs"
-os.makedirs(WORK_DIR, exist_ok=True)
-
-print("DATA_ROOT =", DATA_ROOT)
-print("IMG_DIR   =", IMG_DIR)
-print("TRAIN_CSV =", TRAIN_CSV)
-print("TEST_CSV  =", TEST_CSV)
-print("WORK_DIR  =", WORK_DIR)
-
-# ---- Class Hierarchical Mapping ----
-RAW_TO_SUBCLASS = {
-    "civilian car":        0,
-    "civilian aircraft":   1,
-    "military truck":      2,
-    "military tank":       3,
-    "military aircraft":   4,
-    "military helicopter": 5,
-}
-
-SUBCLASS_TO_BINARY = {
-    0: 0, # civilian
-    1: 0, # civilian
-    2: 1, # military
-    3: 1, # military
-    4: 1, # military
-    5: 1, # military
-}
-
-BINARY_NAMES = ["civilian", "military"]
-SUBCLASS_NAMES = [
-    "civilian car",
-    "civilian aircraft",
-    "military truck",
-    "military tank",
-    "military aircraft",
-    "military helicopter"
-]
-
-train_df = pd.read_csv(TRAIN_CSV)
-test_df  = pd.read_csv(TEST_CSV)
-
-train_df = train_df.drop_duplicates(subset="filename", keep="first").reset_index(drop=True)
-test_df  = test_df.drop_duplicates(subset="filename",  keep="first").reset_index(drop=True)
-
-# Add binary mapping helper for reporting
-train_df["label"] = train_df["class"].map(RAW_TO_SUBCLASS).map(SUBCLASS_TO_BINARY)
-test_df["label"]  = test_df["class"].map(RAW_TO_SUBCLASS).map(SUBCLASS_TO_BINARY)
-
-def _file_exists(fn): return os.path.exists(os.path.join(IMG_DIR, fn))
-mask_tr = train_df["filename"].apply(_file_exists)
-mask_te = test_df["filename"].apply(_file_exists)
-train_df = train_df[mask_tr].reset_index(drop=True)
-test_df  = test_df[mask_te].reset_index(drop=True)
-
-# Stratified Split (85% Train, 10% Val, 5% Calibration)
-sss_temp = StratifiedShuffleSplit(n_splits=1, test_size=0.15, random_state=42)
-idx_tr, idx_temp = next(sss_temp.split(train_df.index, train_df["label"]))
-df_tr = train_df.iloc[idx_tr].reset_index(drop=True)
-df_temp = train_df.iloc[idx_temp].reset_index(drop=True)
-
-# Split 15% temp into 10% val (2/3 of temp) and 5% cal (1/3 of temp)
-sss_val_cal = StratifiedShuffleSplit(n_splits=1, test_size=1/3, random_state=42)
-idx_val, idx_cal = next(sss_val_cal.split(df_temp.index, df_temp["label"]))
-df_va = df_temp.iloc[idx_val].reset_index(drop=True)
-df_cal = df_temp.iloc[idx_cal].reset_index(drop=True)
-df_te = test_df.reset_index(drop=True)
-
-# ---- Helper for bounding box crop ----
-def clamp_bbox(xmin, ymin, xmax, ymax, W, H, pad_frac=0.10):
-    bw, bh = xmax - xmin, ymax - ymin
-    pad_w, pad_h = int(round(bw * pad_frac)), int(round(bh * pad_frac))
-    x1 = max(0,      int(xmin) - pad_w)
-    y1 = max(0,      int(ymin) - pad_h)
-    x2 = min(W - 1,  int(xmax) + pad_w)
-    y2 = min(H - 1,  int(ymax) + pad_h)
-    if x2 <= x1 + 1 or y2 <= y1 + 1:
-        return None
-    return x1, y1, x2, y2
-
-# ---- Dataset ----
-class VimHybridDataset(Dataset):
-    def __init__(self, df, img_dir, out_size=224, transform=None,
-                 bbox_pad_frac=0.10, return_label=True):
-        self.df = df.reset_index(drop=True)
-        self.img_dir = img_dir
-        self.out_size = out_size
-        self.transform = transform
-        self.bbox_pad_frac = bbox_pad_frac
-        self.return_label = return_label
-        self._valid_idx = []
-        for i in range(len(self.df)):
-            if os.path.exists(os.path.join(img_dir, self.df.iloc[i]["filename"])):
-                self._valid_idx.append(i)
-
-    def __len__(self):
-        return len(self._valid_idx)
-
-    def __getitem__(self, k):
-        i = self._valid_idx[k]
-        row = self.df.iloc[i]
-        img = Image.open(os.path.join(self.img_dir, row["filename"])).convert("RGB")
-        W, H = img.size
-        box = clamp_bbox(row["xmin"], row["ymin"], row["xmax"], row["ymax"],
-                         W, H, pad_frac=self.bbox_pad_frac)
-        if box is not None:
-            x1, y1, x2, y2 = box
-            img_crop = img.crop(box)
-        else:
-            x1, y1, x2, y2 = 0, 0, W, H
-            img_crop = img
-            
-        scale = 1.1428
-        img_crop = img_crop.resize((int(self.out_size * scale), int(self.out_size * scale)),
-                                    Image.BILINEAR)
-        img_arr = np.asarray(img_crop)
-        if self.transform is not None:
-            img_arr = self.transform(image=img_arr)["image"]
-            
-        if self.return_label:
-            sub_label = RAW_TO_SUBCLASS[row["class"]]
-            bin_label = SUBCLASS_TO_BINARY[sub_label]
-            return img_arr, bin_label, sub_label
-            
-        return img_arr, row["filename"]
 
 
-# ---- Augmentations ----
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
-
-IMG_SIZE = 96 if SMOKE else 224
-RESIZE   = int(IMG_SIZE * 1.1428)
-IMG_MEAN = [0.485, 0.456, 0.406]
-IMG_STD  = [0.229, 0.224, 0.225]
-
-train_tf = A.Compose([
-    A.LongestMaxSize(max_size=RESIZE),
-    A.PadIfNeeded(min_height=RESIZE, min_width=RESIZE, border_mode=0, fill=0),
-    A.RandomResizedCrop(size=(IMG_SIZE, IMG_SIZE), scale=(0.70, 1.00), ratio=(0.85, 1.15)),
-    A.HorizontalFlip(p=0.5),
-    A.Affine(translate_percent=0.05, scale=(0.9, 1.1), rotate=(-10, 10),
-             shear=(-5, 5), p=0.4, fill=0),
-    A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.02, p=0.6),
-    A.OneOf([
-        A.MotionBlur(blur_limit=5),
-        A.GaussianBlur(blur_limit=5),
-        A.GaussNoise(std_range=(0.02, 0.10)),
-    ], p=0.3),
-    A.CoarseDropout(num_holes_range=(1, 3), hole_height_range=(8, 24),
-                    hole_width_range=(8, 24), p=0.25),
-    A.Normalize(mean=IMG_MEAN, std=IMG_STD),
-    ToTensorV2(),
-])
-
-val_tf = A.Compose([
-    A.LongestMaxSize(max_size=RESIZE),
-    A.PadIfNeeded(min_height=RESIZE, min_width=RESIZE, border_mode=0, fill=0),
-    A.CenterCrop(height=IMG_SIZE, width=IMG_SIZE),
-    A.Normalize(mean=IMG_MEAN, std=IMG_STD),
-    ToTensorV2(),
-])
-
-# ---- DataLoaders + WeightedRandomSampler ----
-BATCH_SIZE = 16 if SMOKE else 64
-NUM_WORKERS = 0 if SMOKE else 2
-PIN_MEM = torch.cuda.is_available()
-
-train_ds = VimHybridDataset(df_tr, IMG_DIR, out_size=IMG_SIZE, transform=train_tf)
-val_ds   = VimHybridDataset(df_va, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
-cal_ds   = VimHybridDataset(df_cal, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
-test_ds  = VimHybridDataset(df_te, IMG_DIR, out_size=IMG_SIZE, transform=val_tf, return_label=False)
-
-if SMOKE:
-    df_tr_small = df_tr.sample(n=min(500, len(df_tr)), random_state=42).reset_index(drop=True)
-    df_va_small = df_va.sample(n=min(100, len(df_va)), random_state=42).reset_index(drop=True)
-    df_cal_small = df_cal.sample(n=min(50, len(df_cal)), random_state=42).reset_index(drop=True)
-    train_ds = VimHybridDataset(df_tr_small, IMG_DIR, out_size=IMG_SIZE, transform=train_tf)
-    val_ds   = VimHybridDataset(df_va_small, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
-    cal_ds   = VimHybridDataset(df_cal_small, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
-
-labels_arr = np.array([RAW_TO_SUBCLASS[r] for r in train_ds.df.iloc[train_ds._valid_idx]["class"]])
-class_freq = np.bincount(labels_arr, minlength=6).astype(np.float64)
-sample_w   = 1.0 / np.maximum(class_freq[labels_arr], 1.0)
-sampler = WeightedRandomSampler(
-    weights=torch.from_numpy(sample_w).double(),
-    num_samples=len(sample_w),
-    replacement=True,
-)
-
-train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, sampler=sampler,
-                          num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
-                          persistent_workers=(NUM_WORKERS > 0), drop_last=True)
-val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
-                        num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
-                        persistent_workers=(NUM_WORKERS > 0))
-cal_loader = DataLoader(cal_ds, batch_size=BATCH_SIZE, shuffle=False,
-                        num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
-                        persistent_workers=(NUM_WORKERS > 0))
-test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False,
-                         num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
-                         persistent_workers=(NUM_WORKERS > 0))
-
-# ---- Model Definition ----
-class DropPath(nn.Module):
-    def __init__(self, drop_prob: float = 0.0):
-        super().__init__(); self.drop_prob = drop_prob
-    def forward(self, x):
-        if self.drop_prob == 0.0 or not self.training:
-            return x
-        keep = 1.0 - self.drop_prob
-        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
-        mask = x.new_empty(shape).bernoulli_(keep).div_(keep)
-        return x * mask
-
-class MBConv(nn.Module):
-    def __init__(self, in_c, out_c, stride=1, expand=4, use_se=True, se_r=4, drop_path=0.0):
-        super().__init__()
-        hidden = in_c * expand
-        self.use_res = (stride == 1 and in_c == out_c)
-        layers = []
-        if expand != 1:
-            layers += [nn.Conv2d(in_c, hidden, 1, 1, 0, bias=False),
-                       nn.BatchNorm2d(hidden), nn.SiLU(inplace=True)]
-        layers += [nn.Conv2d(hidden, hidden, 3, stride, 1, groups=hidden, bias=False),
-                   nn.BatchNorm2d(hidden), nn.SiLU(inplace=True)]
-        self.conv = nn.Sequential(*layers)
-        self.proj = nn.Sequential(
-            nn.Conv2d(hidden, out_c, 1, 1, 0, bias=False),
-            nn.BatchNorm2d(out_c),
-        )
-        self.se = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(hidden, max(1, hidden // se_r), 1, 1, 0),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(max(1, hidden // se_r), hidden, 1, 1, 0),
-            nn.Sigmoid(),
-        ) if use_se else None
-        self.drop_path = DropPath(drop_path)
-
-    def forward(self, x):
-        features = self.conv(x)
-        if self.se is not None:
-            features = features * self.se(features)
-        out = self.proj(features)
-        if self.use_res:
-            out = x + self.drop_path(out)
-        return out
-
-class _RefSSM(nn.Module):
-    def __init__(self, d_model, d_state=16, d_conv=4, expand=2, headdim=32, **kw):
-        super().__init__()
-        self.d_model, self.d_state, self.expand = d_model, d_state, expand
-        self.d_inner = expand * d_model
-        assert self.d_inner % headdim == 0
-        self.headdim = headdim
-        self.nheads  = self.d_inner // headdim
-        self.dt_rank = max(1, d_model // 16)
-        self.in_proj  = nn.Linear(d_model, 2 * self.d_inner, bias=False)
-        self.conv1d   = nn.Conv1d(self.d_inner, self.d_inner, d_conv,
-                                  padding=d_conv - 1, groups=self.d_inner)
-        self.x_proj   = nn.Linear(self.d_inner, self.dt_rank + 2 * self.d_state, bias=False)
-        self.dt_proj  = nn.Linear(self.dt_rank, self.d_inner, bias=True)
-        A = torch.arange(1, d_state + 1, dtype=torch.float32).repeat(self.d_inner, 1)
-        self.A_log = nn.Parameter(torch.log(A)); self.A_log._no_weight_decay = True
-        self.D = nn.Parameter(torch.ones(self.d_inner)); self.D._no_weight_decay = True
-        self.out_proj = nn.Linear(self.d_inner, d_model, bias=False)
-        with torch.no_grad():
-            dt = torch.exp(torch.rand(self.d_inner) *
-                           (math.log(0.1) - math.log(0.001)) + math.log(0.001))
-            self.dt_proj.bias.copy_(dt + torch.log(-torch.expm1(-dt)))
-        self.act = nn.SiLU()
-
-    def forward(self, x):
-        B, L, D = x.shape
-        zx = self.in_proj(x); z, x = zx.chunk(2, dim=-1)
-        x = x.transpose(1, 2)
-        u = self.act(self.conv1d(x)[..., :L])
-        x = u.transpose(1, 2)
-        x_dbl = self.x_proj(x)
-        dt, Bp, Cp = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-        dt = F.softplus(self.dt_proj(dt))
-        A = -torch.exp(self.A_log.float())
-        h = x.view(B, L, self.nheads, self.headdim)
-        dB = dt.unsqueeze(-1) * Bp.unsqueeze(-2)
-        state = h.new_zeros(B, self.nheads, self.headdim, self.d_state)
-        ys = []
-        for t in range(L):
-            dA_t = torch.exp(dt[:, t].view(B, self.nheads, self.headdim, 1) *
-                             A.view(self.nheads, self.headdim, self.d_state))
-            dB_t = dB[:, t].view(B, self.nheads, self.headdim, self.d_state) * x[:, t].view(B, self.nheads, self.headdim, 1)
-            state = state * dA_t + dB_t
-            ys.append((state * Cp[:, t].view(B, 1, 1, self.d_state)).sum(-1))
-        y_ssm = torch.stack(ys, dim=1).reshape(B, L, self.d_inner)
-        y = (y_ssm + self.D * x) * self.act(z)
-        return self.out_proj(y)
-
-class RoPE2D(nn.Module):
-    def __init__(self, dim):
-        super().__init__()
-        self.dim = dim
-        # Use quarter dimensions for row and quarter for col (pairs of cos/sin)
-        inv_freq = 1.0 / (10000 ** (torch.arange(0, dim // 2, 2).float() / (dim // 2)))
-        self.register_buffer("inv_freq", inv_freq)
-
-    def forward(self, x, H, W):
-        B, L, D = x.shape
-        device = x.device
-        dtype = x.dtype
-        y_coords = torch.arange(H, device=device, dtype=torch.float32)
-        x_coords = torch.arange(W, device=device, dtype=torch.float32)
-        
-        # Outer product for grid frequencies
-        sinusoid_y = torch.ger(y_coords, self.inv_freq) # [H, D//4]
-        sinusoid_x = torch.ger(x_coords, self.inv_freq) # [W, D//4]
-        
-        # Expand to 2D grid
-        sin_y = sinusoid_y.unsqueeze(1).repeat(1, W, 1).view(L, -1) # [L, D//4]
-        sin_x = sinusoid_x.unsqueeze(0).repeat(H, 1, 1).view(L, -1) # [L, D//4]
-        
-        emb_sin = torch.cat([sin_y, sin_x], dim=-1) # [L, D//2]
-        
-        cos_emb = torch.cos(emb_sin).repeat(1, 2).to(dtype)   # [L, D]
-        sin_emb = torch.sin(emb_sin).repeat(1, 2).to(dtype)   # [L, D]
-        
-        x_rot = torch.cat([-x[..., D//2:], x[..., :D//2]], dim=-1)
-        return x * cos_emb.unsqueeze(0) + x_rot * sin_emb.unsqueeze(0)
-
-class AlternatingMamba3Block(nn.Module):
-    def __init__(self, dim, scan_type="horizontal", d_state=32, expand=2, headdim=32, drop_path=0.1, rope_fraction=0.5, use_outproj_norm=True, use_mamba3=True):
-        super().__init__()
-        self.dim = dim
-        self.scan_type = scan_type
-        self.norm = nn.LayerNorm(dim)
-        self.rope2d = RoPE2D(dim)
-        self.use_mamba3 = use_mamba3 and MAMBA3_OK
-        if self.use_mamba3:
-            kw = dict(d_model=dim, d_state=d_state, expand=expand, headdim=headdim,
-                      is_mimo=False, rope_fraction=rope_fraction, is_outproj_norm=use_outproj_norm)
-            self.mamba_fwd = Mamba3(**kw)
-            self.mamba_bwd = Mamba3(**kw)
-        else:
-            kw = dict(d_state=d_state, expand=expand, headdim=headdim)
-            self.mamba_fwd = _RefSSM(dim, **kw)
-            self.mamba_bwd = _RefSSM(dim, **kw)
-        self.drop_path = DropPath(drop_path)
-        self.gamma = nn.Parameter(torch.full((dim,), 1e-3))
-
-    def forward(self, x):
-        B, L, D = x.shape
-        H = int(round(math.sqrt(L))); W = L // H
-        assert H * W == L
-        
-        x_norm = self.norm(x)
-        x_rope = self.rope2d(x_norm, H, W)
-        
-        if self.scan_type == "horizontal":
-            y_fwd = self.mamba_fwd(x_rope)
-            y_bwd = self.mamba_bwd(x_rope.flip(1)).flip(1)
-            fused = y_fwd + y_bwd
-        elif self.scan_type == "vertical":
-            x_2d = x_rope.view(B, H, W, D).transpose(1, 2).reshape(B, L, D)
-            y_fwd = self.mamba_fwd(x_2d)
-            y_bwd = self.mamba_bwd(x_2d.flip(1)).flip(1)
-            fused = y_fwd + y_bwd
-            fused = fused.view(B, W, H, D).transpose(1, 2).reshape(B, L, D)
-        else:
-            raise ValueError(f"Unknown scan_type: {self.scan_type}")
-            
-        return x + self.drop_path(self.gamma * fused)
-
-class StackedConvStem(nn.Module):
-    def __init__(self, in_channels=3, out_channels=64):
-        super().__init__()
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(32),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(64, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.SiLU(inplace=True),
-        )
-    def forward(self, x):
-        return self.stem(x)
-
-class VimHybrid(nn.Module):
-    def __init__(self, num_classes=6, dim=192, d_state=32, expand=2, headdim=32,
-                 drop_path=0.1, return_features=False, use_mamba3=True):
-        super().__init__()
-        self.return_features = return_features
-        self.dim = dim
-
-        self.stem = StackedConvStem(in_channels=3, out_channels=64)
-        
-        self.stage1 = nn.Sequential(
-            MBConv(64,  128, stride=2, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.25),
-            MBConv(128, 128, stride=1, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.25),
-            MBConv(128, 128, stride=1, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.25),
-        )
-        
-        self.stage2 = nn.Sequential(
-            MBConv(128, 192, stride=2, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.50),
-            MBConv(192, 192, stride=1, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.50),
-            MBConv(192, 192, stride=1, expand=4, use_se=True, se_r=4, drop_path=drop_path*0.50),
-        )
-        
-        self.proj = nn.Sequential(
-            nn.Conv2d(192, dim, 1, 1, 0, bias=False),
-            nn.BatchNorm2d(dim), nn.SiLU(inplace=True),
-        )
-        
-        # FPN skip projections
-        self.s1_proj = nn.Sequential(
-            nn.Conv2d(128, dim, kernel_size=1, bias=False),
-            nn.BatchNorm2d(dim),
-            nn.SiLU(inplace=True)
-        )
-        self.s1_down = nn.AvgPool2d(kernel_size=2, stride=2)
-        
-        self.pos_embed = nn.Parameter(torch.zeros(1, dim, 14, 14))
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-        
-        self.ssm_blocks = nn.Sequential(
-            AlternatingMamba3Block(dim, "horizontal", d_state=d_state, expand=expand, headdim=headdim, drop_path=drop_path, use_mamba3=use_mamba3),
-            AlternatingMamba3Block(dim, "vertical", d_state=d_state, expand=expand, headdim=headdim, drop_path=drop_path, use_mamba3=use_mamba3),
-            AlternatingMamba3Block(dim, "horizontal", d_state=d_state, expand=expand, headdim=headdim, drop_path=drop_path, use_mamba3=use_mamba3),
-            AlternatingMamba3Block(dim, "vertical", d_state=d_state, expand=expand, headdim=headdim, drop_path=drop_path, use_mamba3=use_mamba3),
-        )
-        
-        self.norm    = nn.LayerNorm(dim)
-        
-        self.pool_proj = nn.Sequential(
-            nn.Linear(2 * dim, dim),
-            nn.LayerNorm(dim),
-            nn.SiLU(inplace=True)
-        )
-        
-        self.dropout = nn.Dropout(0.2)
-        self.head    = nn.Linear(dim, num_classes)
-        self._init_weights()
-
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.trunc_normal_(m.weight, std=0.02)
-                if m.bias is not None: nn.init.zeros_(m.bias)
-            elif isinstance(m, (nn.LayerNorm, nn.GroupNorm, nn.BatchNorm2d)):
-                nn.init.zeros_(m.bias); nn.init.ones_(m.weight)
-            elif isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
-
-    def forward_features(self, x):
-        x = self.stem(x)
-        s1 = self.stage1(x)
-        s2 = self.stage2(s1)
-        x = self.proj(s2)
-        
-        # FPN skip fusion
-        x = x + self.s1_down(self.s1_proj(s1))
-        
-        pe = F.interpolate(self.pos_embed, size=x.shape[-2:],
-                           mode="bilinear", align_corners=False)
-        x = x + pe
-        B, C, H, W = x.shape
-        x = x.flatten(2).transpose(1, 2)
-        x = self.ssm_blocks(x)
-        return x, (H, W)
-
-    def forward(self, x):
-        x, _ = self.forward_features(x)
-        x = self.norm(x)
-        
-        # GAP + GMP
-        x_mean = x.mean(dim=1)
-        x_max  = x.max(dim=1)[0]
-        x_pool = torch.cat([x_mean, x_max], dim=-1)
-        x_pool = self.pool_proj(x_pool)
-        
-        if self.return_features:
-            return x_pool
-        x_pool = self.dropout(x_pool)
-        return self.head(x_pool)
-
-# Instantiate and print breakdown
-model = VimHybrid(
-    num_classes=6, dim=192, d_state=32, expand=2, headdim=32,
-    drop_path=0.10, use_mamba3=True,
-).to(DEVICE)
-
-n_params = sum(p.numel() for p in model.parameters())
-n_train  = sum(p.numel() for p in model.parameters() if p.requires_grad)
-print(f"\n=== VimHybrid: {n_params/1e6:.3f} M total  ({n_train/1e6:.3f} M trainable) ===")
-
-# Param breakdown
-groups = OrderedDict()
-for name, p in model.named_parameters():
-    g = name.split('.')[0]
-    groups[g] = groups.get(g, 0) + p.numel()
-for g, n in groups.items():
-    print(f"  {g:18s} {n/1e3:8.1f} k")
-
-# Dry forward test
-model.eval()
-with torch.no_grad():
-    dummy = torch.randn(2, 3, IMG_SIZE, IMG_SIZE, device=DEVICE)
-    out = model(dummy)
-    print(f"Dry forward OK -> logits shape {tuple(out.shape)}")
-
-# ---- Mixup and Hierarchical Focal Loss ----
-def mixup_subclass(x, y_sub, alpha=0.2, num_classes=6, label_smoothing=0.05):
-    if alpha <= 0:
-        y_oh = F.one_hot(y_sub, num_classes).float()
-        y_oh = y_oh * (1 - label_smoothing) + label_smoothing / num_classes
-        return x, y_oh
-    lam = np.random.beta(alpha, alpha)
-    perm = torch.randperm(x.size(0), device=x.device)
-    x_m  = lam * x + (1 - lam) * x[perm]
-    y_oh = F.one_hot(y_sub, num_classes).float()
-    yp   = F.one_hot(y_sub[perm], num_classes).float()
-    y_m  = lam * y_oh + (1 - lam) * yp
-    y_m  = y_m * (1 - label_smoothing) + label_smoothing / num_classes
-    return x_m, y_m
-
-def joint_hierarchical_loss(logits, y_soft_sub, bin_labels, gamma=1.5, beta=1.0):
-    probs_sub = F.softmax(logits, dim=-1)
-    logprobs_sub = F.log_softmax(logits, dim=-1)
-    
-    # Binary predictions (summing subclasses)
-    p_civ = probs_sub[:, 0] + probs_sub[:, 1]
-    p_mil = probs_sub[:, 2] + probs_sub[:, 3] + probs_sub[:, 4] + probs_sub[:, 5]
-    probs_bin = torch.stack([p_civ, p_mil], dim=-1)
-    probs_bin = torch.clamp(probs_bin, min=1e-7, max=1.0 - 1e-7)
-    logprobs_bin = torch.log(probs_bin)
-    
-    # Binary soft targets
-    y_soft_bin = torch.stack([
-        y_soft_sub[:, 0] + y_soft_sub[:, 1],
-        y_soft_sub[:, 2] + y_soft_sub[:, 3] + y_soft_sub[:, 4] + y_soft_sub[:, 5]
-    ], dim=-1)
-    
-    loss_sub = -(y_soft_sub * logprobs_sub).sum(dim=-1)
-    loss_bin = -(y_soft_bin * logprobs_bin).sum(dim=-1)
-    
-    # Focal weight using hard binary labels (only scales the binary term)
-    p_t_bin = probs_bin[torch.arange(bin_labels.size(0)), bin_labels]
-    focal_weight = torch.pow(1.0 - p_t_bin, gamma)
-    
-    total_loss = loss_sub + beta * focal_weight * loss_bin
-    return total_loss.mean()
-
-# ---- Energy scorer (kept for checkpoint backward-compat; not used in training) ----
-def compute_energy(logits, T=1.0):
-    return -T * torch.logsumexp(logits / T, dim=-1)
+def parse_args():
+    p = argparse.ArgumentParser(description="VimHybrid training")
+    p.add_argument("--resume", action="store_true", help="Resume from last checkpoint")
+    p.add_argument("--epochs", type=int, default=None, help="Override epochs")
+    p.add_argument("--batch_size", type=int, default=None, help="Override batch size")
+    p.add_argument("--work_dir", type=str, default="./vimhybrid_runs")
+    return p.parse_args()
 
 
-# ---- Optimization Setup ----
+def build_config(args) -> VimHybridConfig:
+    cfg = VimHybridConfig()
+    if args.epochs is not None:
+        cfg.train.epochs = args.epochs
+    if args.batch_size is not None:
+        cfg.data.batch_size = args.batch_size
+    cfg.train.work_dir = args.work_dir
+    cfg.train.best_ckpt = os.path.join(args.work_dir, "vimhybrid_best.pt")
+    cfg.train.last_ckpt = os.path.join(args.work_dir, "vimhybrid_last.pt")
+    return cfg
+
+
 def make_param_groups(model, weight_decay=0.05):
     decay, nodecay = [], []
     for n, p in model.named_parameters():
-        if not p.requires_grad: continue
-        if (
-            p.ndim == 1
-            or n.endswith("bias")
-            or getattr(p, "_no_weight_decay", False)
-            or "pos_embed" in n
-        ):
+        if not p.requires_grad:
+            continue
+        if (p.ndim == 1 or n.endswith("bias")
+                or getattr(p, "_no_weight_decay", False)
+                or "pos_embed" in n):
             nodecay.append(p)
         else:
             decay.append(p)
     return [
-        {"params": decay,   "weight_decay": weight_decay},
+        {"params": decay, "weight_decay": weight_decay},
         {"params": nodecay, "weight_decay": 0.0},
     ]
 
-EPOCHS = 1 if SMOKE else 40
-WARMUP = 1 if SMOKE else 5
-LR_PEAK = 3e-4
-LR_MIN  = 1e-6
-WEIGHT_DECAY = 0.05
 
-optimizer = torch.optim.AdamW(make_param_groups(model, weight_decay=WEIGHT_DECAY),
-                              lr=LR_PEAK, betas=(0.9, 0.999))
-
-total_steps  = len(train_loader) * EPOCHS
-warmup_steps = len(train_loader) * WARMUP
-def lr_lambda(step):
-    if step < warmup_steps:
-        return (step + 1) / max(1, warmup_steps)
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    return LR_MIN / LR_PEAK + 0.5 * (1 - LR_MIN / LR_PEAK) * (1 + math.cos(math.pi * progress))
-
-scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-
-class ModelEMA:
-    def __init__(self, model, decay=0.999):
-        self.decay = decay
-        self.module = copy.deepcopy(model).eval()
-        for p in self.module.parameters(): p.requires_grad_(False)
-
-    @torch.no_grad()
-    def update(self, model):
-        d = self.decay
-        for ep, mp in zip(self.module.parameters(), model.parameters()):
-            ep.mul_(d).add_(mp.detach(), alpha=1 - d)
-        for eb, mb in zip(self.module.buffers(), model.buffers()):
-            eb.copy_(mb)
-
-ema = ModelEMA(model, decay=0.999)
-
-# ---- Validation Threshold Calibration and Prediction Helpers ----
-def calibrate_threshold(y_true_bin, p_mil):
-    best_theta = 0.5
-    best_f1 = -1.0
-    for theta in np.arange(0.1, 0.9, 0.01):
-        preds = (p_mil >= theta).astype(int)
-        score = f1_score(y_true_bin, preds, average="macro")
-        if score > best_f1:
-            best_f1 = score
-            best_theta = theta
-    return best_theta, best_f1
-
-def predict_hierarchical(probs_sub, theta):
-    p_mil = probs_sub[:, 2:].sum(axis=-1)
-    preds_bin = (p_mil >= theta).astype(int)
-    preds_sub = np.zeros(len(probs_sub), dtype=int)
-    for i in range(len(probs_sub)):
-        if preds_bin[i] == 1:
-            preds_sub[i] = np.argmax(probs_sub[i, 2:]) + 2
-        else:
-            preds_sub[i] = np.argmax(probs_sub[i, :2])
-    return preds_bin, preds_sub
-
-# ---- Training and Validation Helpers ----
-AMP_CTX = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)) if USE_BF16 else contextlib.nullcontext
-
-def train_one_epoch(model, loader, optimizer, scheduler, ema, epoch, total_epochs, mixup_p=0.2):
+def train_one_epoch(model, loader, optimizer, scheduler, ema, epoch, total_epochs,
+                    criterion, consistency_loss_fn, mixup, vos, cfg, device, amp_ctx):
     model.train()
     pbar = tqdm(loader, desc=f"Epoch {epoch+1}/{total_epochs} [train]")
     n_seen, n_correct_bin, loss_sum, loss_n = 0, 0, 0.0, 0
+    vos_active = vos is not None and epoch >= cfg.model.vos_start_epoch
+
     for step, (x, y_bin, y_sub) in enumerate(pbar):
-        x = x.to(DEVICE, non_blocking=True)
-        y_bin = y_bin.to(DEVICE, non_blocking=True)
-        y_sub = y_sub.to(DEVICE, non_blocking=True)
-        
-        do_mix = (np.random.rand() < mixup_p) and (not SMOKE)
+        x = x.to(device, non_blocking=True)
+        y_bin = y_bin.to(device, non_blocking=True)
+        y_sub = y_sub.to(device, non_blocking=True)
+
+        do_mix = np.random.rand() < cfg.model.mixup_p
         if do_mix:
-            x_in, y_soft_sub = mixup_subclass(x, y_sub, alpha=0.2, num_classes=6)
+            x_in, y_soft_sub = mixup(x, y_sub)
         else:
-            y_soft_sub = F.one_hot(y_sub, 6).float() * 0.95 + 0.05 / 6
             x_in = x
-            
+            y_soft_sub = criterion.make_soft_targets(y_sub)
+
         optimizer.zero_grad(set_to_none=True)
-        with AMP_CTX():
-            logits = model(x_in)
-            loss = joint_hierarchical_loss(logits, y_soft_sub, y_bin)
-            
+        with amp_ctx():
+            # Get features first (needed for VOS queue)
+            model.return_features = True
+            features = model(x_in)
+            model.return_features = False
+            logits = model.head(model.dropout(features))
+
+            loss = criterion(logits, y_soft_sub, y_bin)
+            if consistency_loss_fn is not None:
+                loss = loss + cfg.model.consistency_weight * consistency_loss_fn(logits)
+
+            # VOS: update queue with real (non-mixup) features, compute energy reg loss
+            if vos is not None:
+                if not do_mix:
+                    vos.update_queue(features.detach(), y_sub)
+                if vos_active:
+                    vos_loss = vos.compute_vos_loss(logits, model.head, model.dropout)
+                    loss = loss + vos_loss
+
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
         optimizer.step()
         scheduler.step()
         ema.update(model)
-        
+
         with torch.no_grad():
             probs = F.softmax(logits, dim=-1)
             p_mil = probs[:, 2:].sum(dim=-1)
             preds_bin = (p_mil >= 0.5).long()
             loss_sum += loss.item() * y_bin.size(0)
-            loss_n   += y_bin.size(0)
+            loss_n += y_bin.size(0)
             if not do_mix:
                 n_correct_bin += (preds_bin == y_bin).sum().item()
-                n_seen        += y_bin.size(0)
-                
-        pbar.set_postfix({"loss": f"{loss.item():.4f}",
-                          "acc_bin":  f"{n_correct_bin/max(1, n_seen):.3f}",
-                          "lr":   f"{optimizer.param_groups[0]['lr']:.2e}"})
+                n_seen += y_bin.size(0)
+
+        pbar.set_postfix(loss=f"{loss.item():.4f}",
+                         acc_bin=f"{n_correct_bin/max(1, n_seen):.3f}",
+                         lr=f"{optimizer.param_groups[0]['lr']:.2e}")
     return loss_sum / max(1, loss_n), n_correct_bin / max(1, n_seen)
 
 
 @torch.no_grad()
-def validate(model, loader, use_ema=False, tag="val", calibrated_theta=0.5):
+def validate(model, loader, use_ema, ema, tag, calibrated_theta, cfg, device, amp_ctx):
     target_model = ema.module if use_ema else model
     target_model.eval()
     pbar = tqdm(loader, desc=f"[{tag}{' EMA' if use_ema else ''}]")
     loss_sum, n_seen = 0.0, 0
-    all_probs, all_targets_bin, all_targets_sub = [], [], []
+    all_probs, all_bin, all_sub = [], [], []
+
+    criterion = HierarchicalFocalLoss(
+        num_classes=cfg.model.num_classes, gamma=cfg.model.focal_gamma,
+        beta=cfg.model.focal_beta, label_smoothing=cfg.model.label_smoothing)
+
     for x, y_bin, y_sub in pbar:
-        x = x.to(DEVICE, non_blocking=True)
-        y_bin = y_bin.to(DEVICE, non_blocking=True)
-        y_sub = y_sub.to(DEVICE, non_blocking=True)
-        with AMP_CTX():
+        x = x.to(device, non_blocking=True)
+        y_bin = y_bin.to(device, non_blocking=True)
+        y_sub = y_sub.to(device, non_blocking=True)
+        with amp_ctx():
             logits = target_model(x)
-            y_soft_sub = F.one_hot(y_sub, 6).float() * 0.95 + 0.05 / 6
-            loss = joint_hierarchical_loss(logits, y_soft_sub, y_bin)
-            
+            y_soft = criterion.make_soft_targets(y_sub)
+            loss = criterion(logits, y_soft, y_bin)
         probs = F.softmax(logits, dim=-1)
-        loss_sum  += loss.item() * y_bin.size(0)
-        n_seen    += y_bin.size(0)
+        loss_sum += loss.item() * y_bin.size(0)
+        n_seen += y_bin.size(0)
         all_probs.append(probs.float().cpu())
-        all_targets_bin.append(y_bin.cpu())
-        all_targets_sub.append(y_sub.cpu())
-        
+        all_bin.append(y_bin.cpu())
+        all_sub.append(y_sub.cpu())
+
     probs_all = torch.cat(all_probs).numpy()
-    y_bin_all = torch.cat(all_targets_bin).numpy()
-    y_sub_all = torch.cat(all_targets_sub).numpy()
-    
-    # Calibrate decision boundary first
+    y_bin_all = torch.cat(all_bin).numpy()
+    y_sub_all = torch.cat(all_sub).numpy()
+
     p_mil_all = probs_all[:, 2:].sum(axis=-1)
-    best_theta, best_f1_bin = calibrate_threshold(y_bin_all, p_mil_all)
-    
-    # Predict using the specified or calibrated theta
+    best_theta, _ = calibrate_threshold(y_bin_all, p_mil_all)
     eval_theta = calibrated_theta if tag in ("test", "best-val") else best_theta
     preds_bin, preds_sub = predict_hierarchical(probs_all, eval_theta)
-    
+
     acc_bin = accuracy_score(y_bin_all, preds_bin)
     acc_sub = accuracy_score(y_sub_all, preds_sub)
     bacc_bin = balanced_accuracy_score(y_bin_all, preds_bin)
-    f1_bin_macro = f1_score(y_bin_all, preds_bin, average="macro")
-    f1_sub_macro = f1_score(y_sub_all, preds_sub, average="macro")
-    
-    try: auc_bin = roc_auc_score(y_bin_all, p_mil_all)
-    except: auc_bin = float("nan")
-    
-    return loss_sum/max(1, n_seen), acc_bin, acc_sub, bacc_bin, f1_bin_macro, f1_sub_macro, auc_bin, y_bin_all, y_sub_all, p_mil_all, probs_all, best_theta
-
-# ---- Checkpoint Helpers ----
-BEST_CKPT = os.path.join(WORK_DIR, "vimhybrid_best.pt")
-LAST_CKPT = os.path.join(WORK_DIR, "vimhybrid_last.pt")
-
-history = {"train_loss": [], "train_acc_bin": [],
-           "val_loss": [], "val_acc_bin": [], "val_acc_sub": [], "val_f1_bin_macro": [], "val_f1_sub_macro": [], "val_auc": [],
-           "ema_val_loss": [], "ema_val_acc_bin": [], "ema_val_acc_sub": [], "ema_val_f1_bin_macro": [], "ema_val_f1_sub_macro": [], "ema_val_auc": [],
-           "lr": [], "calibrated_theta": []}
-
-
-best_f1_bin_macro = -1.0
-patience = 8
-patience_left = patience
-epoch_start = 0
-if os.path.exists(LAST_CKPT):
+    f1_bin = f1_score(y_bin_all, preds_bin, average="macro")
+    f1_sub = f1_score(y_sub_all, preds_sub, average="macro")
     try:
-        print(f"Loading checkpoint {LAST_CKPT} to resume training...")
-        checkpoint = torch.load(LAST_CKPT, map_location=DEVICE, weights_only=False)
-        model.load_state_dict(checkpoint["model"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        scheduler.load_state_dict(checkpoint["scheduler"])
-        ema.module.load_state_dict(checkpoint["ema"])
-        best_f1_bin_macro = checkpoint["best_f1_bin_macro"]
-        patience_left = checkpoint["patience_left"]
-        history = checkpoint["history"]
-        epoch_start = checkpoint["epoch"] + 1
-        print(f"Resuming from epoch {epoch_start + 1} with best F1 {best_f1_bin_macro:.4f}")
-    except Exception as e:
-        print(f"Failed to load checkpoint to resume, starting from scratch. Error: {e}")
+        auc_bin = roc_auc_score(y_bin_all, p_mil_all)
+    except Exception:
+        auc_bin = float("nan")
 
-# ---- Training Loop ----
-print(f"Checkpoints paths:\n  {BEST_CKPT}\n  {LAST_CKPT}")
-t0 = time.time()
-for ep in range(epoch_start, EPOCHS):
-    tl, ta_bin = train_one_epoch(model, train_loader, optimizer, scheduler, ema, ep, EPOCHS, mixup_p=(0.0 if SMOKE else 0.2))
-    
-    vl, va_bin, va_sub, vbacc_bin, vf1_bin, vf1_sub, vauc, _, _, _, _, v_theta = validate(model, val_loader, use_ema=False, tag="val")
-    el, ea_bin, ea_sub, ebacc_bin, ef1_bin, ef1_sub, eauc, _, _, _, _, e_theta = validate(model, val_loader, use_ema=True,  tag="val")
-    
-    history["train_loss"].append(tl); history["train_acc_bin"].append(ta_bin)
-    history["val_loss"].append(vl);   history["val_acc_bin"].append(va_bin); history["val_acc_sub"].append(va_sub)
-    history["val_f1_bin_macro"].append(vf1_bin); history["val_f1_sub_macro"].append(vf1_sub); history["val_auc"].append(vauc)
-    history["ema_val_loss"].append(el); history["ema_val_acc_bin"].append(ea_bin); history["ema_val_acc_sub"].append(ea_sub)
-    history["ema_val_f1_bin_macro"].append(ef1_bin); history["ema_val_f1_sub_macro"].append(ef1_sub); history["ema_val_auc"].append(eauc)
-    history["lr"].append(optimizer.param_groups[0]["lr"])
-    history["calibrated_theta"].append(e_theta)
-    
-    print(f"Epoch {ep+1:02d}/{EPOCHS}  |  "
-          f"train loss {tl:.4f} acc_bin {ta_bin:.3f}  |  "
-          f"val loss {vl:.4f} acc_bin {va_bin:.3f} f1_sub {vf1_sub:.3f}  |  "
-          f"EMA acc_bin {ea_bin:.3f} f1_sub {ef1_sub:.3f} theta {e_theta:.2f}  |  "
-          f"lr {history['lr'][-1]:.2e}  |  {time.time()-t0:.1f}s")
-          
-    torch.save({"epoch": ep, "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
-                "ema": ema.module.state_dict(), "best_f1_bin_macro": best_f1_bin_macro,
-                "patience_left": patience_left, "history": history}, LAST_CKPT)
-                
-    score = ef1_bin
-    if score > best_f1_bin_macro:
-        best_f1_bin_macro = score
-        patience_left = patience
-        torch.save({"epoch": ep, "model": ema.module.state_dict(),
-                    "best_f1_bin_macro": best_f1_bin_macro, "history": history, 
-                    "best_theta": e_theta}, BEST_CKPT)
-        print(f"  -> new best (EMA F1-macro Binary {best_f1_bin_macro:.4f})")
+    return (loss_sum / max(1, n_seen), acc_bin, acc_sub, bacc_bin,
+            f1_bin, f1_sub, auc_bin, y_bin_all, y_sub_all,
+            p_mil_all, probs_all, best_theta)
+
+
+def main():
+    args = parse_args()
+    cfg = build_config(args)
+
+    print(f"Device: {DEVICE}", end="")
+    if torch.cuda.is_available():
+        print(f" ({torch.cuda.get_device_name(0)})")
     else:
-        patience_left -= 1
-        if patience_left <= 0:
-            print(f"Early stopping at epoch {ep+1}")
-            break
+        print()
+    print(f"Mamba3: {'OK' if MAMBA3_OK else 'RefSSM fallback'} | BF16: {USE_BF16}")
 
-print(f"\nTraining complete in {time.time()-t0:.1f}s. Best EMA F1-macro Binary = {best_f1_bin_macro:.4f}")
+    seed_everything(cfg.data.random_seed)
+    os.makedirs(cfg.train.work_dir, exist_ok=True)
 
-# ---- Evaluation on best checkpoint ----
-if __name__ == "__main__":
-    print("\nEvaluating best checkpoint...")
-    ck = torch.load(BEST_CKPT, weights_only=False)
-    model_best = VimHybrid(num_classes=6, dim=192, d_state=32, expand=2, headdim=32, drop_path=0.0, use_mamba3=True).to(DEVICE)
+    # Data
+    data = build_dataloaders(cfg)
+    train_loader = data["train_loader"]
+    val_loader = data["val_loader"]
+    cal_loader = data["cal_loader"]
+    print(f"Train: {len(data['df_tr'])} | Val: {len(data['df_va'])} | "
+          f"Cal: {len(data['df_cal'])} | Test: {len(data['df_te'])}")
+
+    # Model
+    model = VimHybrid(
+        num_classes=cfg.model.num_classes, dim=cfg.model.dim,
+        d_state=cfg.model.d_state, expand=cfg.model.expand,
+        headdim=cfg.model.headdim, drop_path=cfg.model.drop_path,
+        use_mamba3=cfg.model.use_mamba3,
+        num_scan_directions=cfg.model.num_scan_directions,
+        gem_p=cfg.model.gem_p,
+    ).to(DEVICE)
+    print(f"\n{model.parameter_summary()}")
+
+    model.eval()
+    with torch.no_grad():
+        dummy = torch.randn(2, 3, cfg.data.img_size, cfg.data.img_size, device=DEVICE)
+        print(f"Forward OK -> {tuple(model(dummy).shape)}")
+
+    # Losses
+    criterion = HierarchicalFocalLoss(
+        num_classes=cfg.model.num_classes, gamma=cfg.model.focal_gamma,
+        beta=cfg.model.focal_beta, label_smoothing=cfg.model.label_smoothing)
+    consistency_loss_fn = HierarchyConsistencyLoss(temperature=0.5)
+    mixup = MixupTransform(alpha=cfg.model.mixup_alpha,
+                           num_classes=cfg.model.num_classes,
+                           label_smoothing=cfg.model.label_smoothing)
+
+    # VOS (Virtual Outlier Synthesis)
+    vos = None
+    if cfg.model.use_vos:
+        vos = VirtualOutlierSynthesis(
+            num_classes=cfg.model.num_classes, feat_dim=cfg.model.dim,
+            queue_size=cfg.model.vos_queue_size,
+            start_epoch=cfg.model.vos_start_epoch,
+            sample_from=cfg.model.vos_sample_from,
+            num_select=cfg.model.vos_num_select,
+            loss_weight=cfg.model.vos_loss_weight,
+        ).to(DEVICE)
+        print(f"VOS: enabled (start_epoch={cfg.model.vos_start_epoch}, "
+              f"queue={cfg.model.vos_queue_size}/class, weight={cfg.model.vos_loss_weight})")
+
+    # Optimizer + scheduler
+    param_groups = make_param_groups(model, weight_decay=cfg.train.weight_decay)
+    if vos is not None:
+        param_groups.append({"params": vos.get_params(), "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(param_groups, lr=cfg.train.lr_peak, betas=(0.9, 0.999))
+
+    total_steps = len(train_loader) * cfg.train.epochs
+    warmup_steps = len(train_loader) * cfg.train.warmup_epochs
+
+    def lr_lambda(step):
+        if step < warmup_steps:
+            return (step + 1) / max(1, warmup_steps)
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        ratio = cfg.train.lr_min / cfg.train.lr_peak
+        return ratio + 0.5 * (1 - ratio) * (1 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    ema = ModelEMA(model, decay=cfg.train.ema_decay)
+
+    amp_ctx = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)
+               if USE_BF16 and cfg.train.use_bf16 else contextlib.nullcontext)
+
+    # History
+    history = {k: [] for k in [
+        "train_loss", "train_acc_bin", "val_loss", "val_acc_bin", "val_acc_sub",
+        "val_f1_bin", "val_f1_sub", "val_auc",
+        "ema_val_loss", "ema_val_acc_bin", "ema_val_acc_sub",
+        "ema_val_f1_bin", "ema_val_f1_sub", "ema_val_auc",
+        "lr", "theta",
+    ]}
+
+    best_f1 = -1.0
+    patience_left = cfg.train.patience
+    epoch_start = 0
+
+    if args.resume and os.path.exists(cfg.train.last_ckpt):
+        try:
+            ck = torch.load(cfg.train.last_ckpt, map_location=DEVICE, weights_only=False)
+            model.load_state_dict(ck["model"])
+            optimizer.load_state_dict(ck["optimizer"])
+            scheduler.load_state_dict(ck["scheduler"])
+            ema.module.load_state_dict(ck["ema"])
+            best_f1 = ck["best_f1"]
+            patience_left = ck["patience_left"]
+            history = ck["history"]
+            epoch_start = ck["epoch"] + 1
+            print(f"Resumed from epoch {epoch_start + 1} (best F1={best_f1:.4f})")
+        except Exception as e:
+            print(f"Resume failed: {e}. Starting fresh.")
+
+    # Training loop
+    t0 = time.time()
+    for ep in range(epoch_start, cfg.train.epochs):
+        tl, ta = train_one_epoch(
+            model, train_loader, optimizer, scheduler, ema, ep, cfg.train.epochs,
+            criterion, consistency_loss_fn, mixup, vos, cfg, DEVICE, amp_ctx)
+
+        vl, va_bin, va_sub, _, vf1_bin, vf1_sub, vauc, _, _, _, _, v_theta = \
+            validate(model, val_loader, False, ema, "val", 0.5, cfg, DEVICE, amp_ctx)
+        el, ea_bin, ea_sub, _, ef1_bin, ef1_sub, eauc, _, _, _, _, e_theta = \
+            validate(model, val_loader, True, ema, "val", 0.5, cfg, DEVICE, amp_ctx)
+
+        history["train_loss"].append(tl); history["train_acc_bin"].append(ta)
+        history["val_loss"].append(vl); history["val_acc_bin"].append(va_bin)
+        history["val_acc_sub"].append(va_sub)
+        history["val_f1_bin"].append(vf1_bin); history["val_f1_sub"].append(vf1_sub)
+        history["val_auc"].append(vauc)
+        history["ema_val_loss"].append(el); history["ema_val_acc_bin"].append(ea_bin)
+        history["ema_val_acc_sub"].append(ea_sub)
+        history["ema_val_f1_bin"].append(ef1_bin); history["ema_val_f1_sub"].append(ef1_sub)
+        history["ema_val_auc"].append(eauc)
+        history["lr"].append(optimizer.param_groups[0]["lr"])
+        history["theta"].append(e_theta)
+
+        print(f"Epoch {ep+1:02d}/{cfg.train.epochs}  |  "
+              f"train {tl:.4f}/{ta:.3f}  |  "
+              f"val {vl:.4f}/f1_sub {vf1_sub:.3f}  |  "
+              f"EMA {ea_bin:.3f}/f1_sub {ef1_sub:.3f} θ{e_theta:.2f}  |  "
+              f"lr {history['lr'][-1]:.2e}  |  {time.time()-t0:.1f}s")
+
+        torch.save({"epoch": ep, "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "ema": ema.module.state_dict(), "best_f1": best_f1,
+                    "patience_left": patience_left, "history": history},
+                   cfg.train.last_ckpt)
+
+        if ef1_bin > best_f1:
+            best_f1 = ef1_bin
+            patience_left = cfg.train.patience
+            torch.save({"epoch": ep, "model": ema.module.state_dict(),
+                        "best_f1": best_f1, "history": history,
+                        "best_theta": e_theta}, cfg.train.best_ckpt)
+            print(f"  -> new best (EMA F1 {best_f1:.4f})")
+        else:
+            patience_left -= 1
+            if patience_left <= 0:
+                print(f"Early stopping at epoch {ep+1}")
+                break
+
+    print(f"\nDone in {time.time()-t0:.1f}s. Best EMA F1 = {best_f1:.4f}")
+
+    # Evaluation
+    evaluate_best(cfg, data, DEVICE, amp_ctx, history)
+
+
+def evaluate_best(cfg, data, device, amp_ctx, history):
+    print("\n=== Evaluating best checkpoint ===")
+    ck = torch.load(cfg.train.best_ckpt, weights_only=False)
+
+    model_best = VimHybrid(
+        num_classes=cfg.model.num_classes, dim=cfg.model.dim,
+        d_state=cfg.model.d_state, expand=cfg.model.expand,
+        headdim=cfg.model.headdim, drop_path=0.0,
+        use_mamba3=cfg.model.use_mamba3,
+        num_scan_directions=cfg.model.num_scan_directions,
+        gem_p=cfg.model.gem_p,
+    ).to(device)
     model_best.load_state_dict(ck["model"])
     model_best.eval()
-    
-    # 1. Calibrate theta on held-out calibration set
-    print("Calibrating classification threshold theta on held-out calibration set...")
-    _, _, _, _, _, _, _, y_bin_cal, y_sub_cal, p_mil_cal, probs_cal, calibrated_theta = validate(
-        model_best, cal_loader, use_ema=False, tag="cal", calibrated_theta=0.5
-    )
-    print(f"Calibrated threshold theta: {calibrated_theta:.2f}")
-    
-    # 2. Extract training features for KNN-OOD
-    print("\nExtracting reference training features for KNN-OOD...")
-    model_best.return_features = True
-    train_ds_eval = VimHybridDataset(df_tr_small if SMOKE else df_tr, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
-    train_loader_eval = DataLoader(train_ds_eval, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS)
-    
-    train_features_list = []
-    train_labels_list = []
-    with torch.no_grad():
-        for batch_x, _, batch_y_sub in tqdm(train_loader_eval, desc="Train Features"):
-            batch_x = batch_x.to(DEVICE)
-            with AMP_CTX():
-                feats = model_best(batch_x)
-            train_features_list.append(feats.float().cpu())
-            train_labels_list.append(batch_y_sub)
-    train_features_all = torch.cat(train_features_list).numpy()
-    train_labels_all = torch.cat(train_labels_list).numpy()
-    
-    # 3. Extract calibration features for KNN-OOD
-    print("Extracting calibration features for KNN-OOD...")
-    cal_features_list = []
-    with torch.no_grad():
-        for batch_x, _, batch_y_sub in tqdm(cal_loader, desc="Cal Features"):
-            batch_x = batch_x.to(DEVICE)
-            with AMP_CTX():
-                feats = model_best(batch_x)
-            cal_features_list.append(feats.float().cpu())
-    cal_features_all = torch.cat(cal_features_list).numpy()
-    
-    # Restore model state
-    model_best.return_features = False
-    
-    # 4. Calibrate KNN threshold on calibration set
-    k_neighbors = 5
-    from sklearn.neighbors import NearestNeighbors
-    # L2 normalize features
-    train_features_norm = train_features_all / np.maximum(np.linalg.norm(train_features_all, axis=1, keepdims=True), 1e-9)
-    cal_features_norm = cal_features_all / np.maximum(np.linalg.norm(cal_features_all, axis=1, keepdims=True), 1e-9)
-    
-    nbrs = NearestNeighbors(n_neighbors=k_neighbors, algorithm='auto').fit(train_features_norm)
-    distances, _ = nbrs.kneighbors(cal_features_norm)
-    knn_distances_cal = distances[:, k_neighbors - 1]
-    
-    calibrated_tau_knn = float(np.percentile(knn_distances_cal, 95))
-    print(f"Calibrated KNN-OOD threshold tau_knn (95% TPR) on L2 normalized features: {calibrated_tau_knn:.4f}")
-    
-    # 5. Evaluate on validation set
-    print("\nEvaluating best checkpoint on held-out validation set...")
-    vl, va_bin, va_sub, vbacc_bin, vf1_bin, vf1_sub, vauc, y_bin, y_sub, p_mil, probs, _ = validate(
-        model_best, val_loader, use_ema=False, tag="best-val", calibrated_theta=calibrated_theta
-    )
 
-    # 6. Overwrite best checkpoint with training feature DB, calibrated thresholds, and validation metrics
-    torch.save({
-        "epoch": ck.get("epoch", 39),
-        "model": ck["model"],
-        "best_f1_bin_macro": best_f1_bin_macro,
-        "best_theta": calibrated_theta,
-        "train_features": train_features_all,
-        "train_labels": train_labels_all,
-        "best_tau_knn": calibrated_tau_knn,
-        "best_acc_bin": va_bin,
-        "best_acc_sub": va_sub
-    }, BEST_CKPT)
-    print("Reference training features and calibrated thresholds saved to best checkpoint.")
+    # Calibrate theta
+    _, _, _, _, _, _, _, y_bin_cal, _, _, _, calibrated_theta = \
+        validate(model_best, data["cal_loader"], False, None, "cal",
+                 0.5, cfg, device, amp_ctx)
+    print(f"Calibrated theta: {calibrated_theta:.2f}")
+
+    # Extract features and logits for OOD calibration
+    model_best.return_features = True
+    train_ds = VimHybridDataset(
+        data["df_tr"], cfg.data.img_dir, cfg.raw_to_subclass, cfg.subclass_to_binary,
+        out_size=cfg.data.img_size, transform=data["val_aug"])
+    train_eval_loader = torch.utils.data.DataLoader(
+        train_ds, batch_size=cfg.data.batch_size, shuffle=False,
+        num_workers=cfg.data.num_workers)
+
+    train_feats, train_labels = [], []
+    with torch.no_grad():
+        for bx, _, by in tqdm(train_eval_loader, desc="Train features"):
+            with amp_ctx():
+                feats = model_best(bx.to(device))
+            train_feats.append(feats.float().cpu())
+            train_labels.append(by)
+    train_feats = torch.cat(train_feats).numpy()
+    train_labels = torch.cat(train_labels).numpy()
+
+    cal_feats, cal_logits = [], []
+    with torch.no_grad():
+        for bx, _, _ in tqdm(data["cal_loader"], desc="Cal features"):
+            with amp_ctx():
+                feats = model_best(bx.to(device))
+            cal_feats.append(feats.float().cpu())
+            # Get logits for energy calibration
+            logits = model_best.head(feats)
+            cal_logits.append(logits.float().cpu())
+    cal_feats = torch.cat(cal_feats).numpy()
+    cal_logits = torch.cat(cal_logits)
+    model_best.return_features = False
+
+    # Fit OOD scorers
+    knn = KNNScorer(k=cfg.ood.knn_k)
+    knn.fit(train_feats)
+    tau_knn = knn.calibrate(cal_feats, percentile=cfg.ood.knn_percentile)
+    print(f"KNN tau: {tau_knn:.4f}")
+
+    maha = MahalanobisScorer(num_classes=cfg.model.num_classes)
+    maha.fit(train_feats, train_labels)
+    tau_maha = maha.calibrate(cal_feats, percentile=cfg.ood.knn_percentile)
+    print(f"Mahalanobis tau: {tau_maha:.4f}")
+
+    # Energy threshold: 95th percentile of calibration energy scores
+    cal_energy = compute_energy(cal_logits).numpy()
+    tau_energy = float(np.percentile(cal_energy, cfg.ood.knn_percentile))
+    print(f"Energy tau: {tau_energy:.4f}")
+
+    # Evaluate
+    vl, va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc, y_bin, y_sub, _, probs, _ = \
+        validate(model_best, data["val_loader"], False, None, "best-val",
+                 calibrated_theta, cfg, device, amp_ctx)
     preds_bin, preds_sub = predict_hierarchical(probs, calibrated_theta)
-    
-    print(f"\n=== Best (EMA) checkpoint validation results ===")
-    print(f"  Binary Accuracy          = {va_bin:.4f}")
-    print(f"  Binary Balanced Accuracy = {vbacc_bin:.4f}")
-    print(f"  Binary F1 (macro)        = {vf1_bin:.4f}")
-    print(f"  Binary ROC AUC           = {vauc:.4f}")
-    print(f"  Subclass Accuracy        = {va_sub:.4f}")
-    print(f"  Subclass F1 (macro)      = {vf1_sub:.4f}")
-    
-    print("\nClassification report (Binary):")
-    print(classification_report(y_bin, preds_bin, target_names=BINARY_NAMES, digits=4))
-    
-    print("\nClassification report (Subclass):")
-    print(classification_report(y_sub, preds_sub, target_names=SUBCLASS_NAMES, digits=4))
-    
-    # Generate Heatmaps
-    cm_bin = confusion_matrix(y_bin, preds_bin)
-    cm_bin_norm = cm_bin.astype(np.float32) / np.maximum(1, cm_bin.sum(axis=1, keepdims=True))
-    
+
+    # Save enriched checkpoint
+    torch.save({
+        "epoch": ck.get("epoch", cfg.train.epochs - 1),
+        "model": ck["model"], "best_f1": ck["best_f1"],
+        "best_theta": calibrated_theta,
+        "train_features": train_feats, "train_labels": train_labels,
+        "best_tau_knn": tau_knn, "best_tau_maha": tau_maha,
+        "best_tau_energy": tau_energy,
+        "best_acc_bin": va_bin, "best_acc_sub": va_sub,
+    }, cfg.train.best_ckpt)
+
+    # Print results
+    print(f"\n=== Validation Results ===")
+    print(f"  Binary Acc     = {va_bin:.4f}")
+    print(f"  Binary Bal Acc = {vbacc:.4f}")
+    print(f"  Binary F1      = {vf1_bin:.4f}")
+    print(f"  Binary AUC     = {vauc:.4f}")
+    print(f"  Subclass Acc   = {va_sub:.4f}")
+    print(f"  Subclass F1    = {vf1_sub:.4f}")
+    print(f"\n{classification_report(y_bin, preds_bin, target_names=cfg.binary_names, digits=4)}")
+    print(classification_report(y_sub, preds_sub, target_names=cfg.subclass_names, digits=4))
+
+    # Plots
+    _generate_plots(cfg, history, y_bin, y_sub, preds_bin, preds_sub)
+    _write_report(cfg, calibrated_theta, tau_knn, tau_maha, tau_energy,
+                  train_feats.shape[0], va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc,
+                  y_bin, y_sub, preds_bin, preds_sub)
+
+
+def _generate_plots(cfg, history, y_bin, y_sub, preds_bin, preds_sub):
+    wd = cfg.train.work_dir
+
+    # Binary confusion matrix
+    cm = confusion_matrix(y_bin, preds_bin)
+    cm_n = cm.astype(np.float32) / np.maximum(1, cm.sum(axis=1, keepdims=True))
     fig, ax = plt.subplots(1, 2, figsize=(12, 5))
-    sns.heatmap(cm_bin, annot=True, fmt="d", cmap="Blues", xticklabels=BINARY_NAMES, yticklabels=BINARY_NAMES, ax=ax[0])
-    ax[0].set_title("Binary Confusion Matrix (counts)")
-    sns.heatmap(cm_bin_norm, annot=True, fmt=".2%", cmap="Blues", xticklabels=BINARY_NAMES, yticklabels=BINARY_NAMES, ax=ax[1])
-    ax[1].set_title("Binary Confusion Matrix (row-normalized)")
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=cfg.binary_names, yticklabels=cfg.binary_names, ax=ax[0])
+    ax[0].set_title("Binary CM (counts)")
+    sns.heatmap(cm_n, annot=True, fmt=".2%", cmap="Blues",
+                xticklabels=cfg.binary_names, yticklabels=cfg.binary_names, ax=ax[1])
+    ax[1].set_title("Binary CM (row-%)")
     plt.tight_layout()
-    plt.savefig(os.path.join(WORK_DIR, "confusion_matrix_binary.png"), dpi=130)
+    plt.savefig(os.path.join(wd, "confusion_matrix_binary.png"), dpi=130)
     plt.close()
-    
-    cm_sub = confusion_matrix(y_sub, preds_sub)
-    cm_sub_norm = cm_sub.astype(np.float32) / np.maximum(1, cm_sub.sum(axis=1, keepdims=True))
-    
+
+    # Subclass confusion matrix
+    cm = confusion_matrix(y_sub, preds_sub)
+    cm_n = cm.astype(np.float32) / np.maximum(1, cm.sum(axis=1, keepdims=True))
     fig, ax = plt.subplots(1, 2, figsize=(18, 7))
-    sns.heatmap(cm_sub, annot=True, fmt="d", cmap="Blues", xticklabels=SUBCLASS_NAMES, yticklabels=SUBCLASS_NAMES, ax=ax[0])
-    ax[0].set_title("Subclass Confusion Matrix (counts)")
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=cfg.subclass_names, yticklabels=cfg.subclass_names, ax=ax[0])
+    ax[0].set_title("Subclass CM (counts)")
     plt.setp(ax[0].get_xticklabels(), rotation=45, ha="right")
-    sns.heatmap(cm_sub_norm, annot=True, fmt=".2%", cmap="Blues", xticklabels=SUBCLASS_NAMES, yticklabels=SUBCLASS_NAMES, ax=ax[1])
-    ax[1].set_title("Subclass Confusion Matrix (row-normalized)")
+    sns.heatmap(cm_n, annot=True, fmt=".2%", cmap="Blues",
+                xticklabels=cfg.subclass_names, yticklabels=cfg.subclass_names, ax=ax[1])
+    ax[1].set_title("Subclass CM (row-%)")
     plt.setp(ax[1].get_xticklabels(), rotation=45, ha="right")
     plt.tight_layout()
-    plt.savefig(os.path.join(WORK_DIR, "confusion_matrix_subclass.png"), dpi=130)
+    plt.savefig(os.path.join(wd, "confusion_matrix_subclass.png"), dpi=130)
     plt.close()
-    
-    # Plot Curves
+
+    # Curves
     fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-    axes[0].plot(history["train_loss"], label="train loss", linewidth=2)
-    axes[0].plot(history["val_loss"],   label="val loss",   linewidth=2)
-    axes[0].plot(history["ema_val_loss"], label="EMA val loss", linestyle="--", linewidth=2)
-    axes[0].set_title("Loss Curves"); axes[0].legend(); axes[0].grid(True, alpha=0.3)
-    
-    axes[1].plot(history["train_acc_bin"], label="train acc binary", linewidth=2)
-    axes[1].plot(history["ema_val_acc_bin"], label="EMA val acc binary", linestyle="--", linewidth=2)
-    axes[1].plot(history["ema_val_acc_sub"], label="EMA val acc subclass", linestyle=":", linewidth=2)
-    axes[1].set_title("Accuracy Curves"); axes[1].legend(); axes[1].grid(True, alpha=0.3)
-    
-    axes[2].plot(history["ema_val_f1_bin_macro"], label="EMA val F1 binary macro", linewidth=2)
-    axes[2].plot(history["ema_val_f1_sub_macro"], label="EMA val F1 subclass macro", linestyle="--", linewidth=2)
-    axes[2].set_title("F1 Metrics"); axes[2].legend(); axes[2].grid(True, alpha=0.3)
-    
+    axes[0].plot(history["train_loss"], label="train", lw=2)
+    axes[0].plot(history["val_loss"], label="val", lw=2)
+    axes[0].plot(history["ema_val_loss"], label="EMA val", ls="--", lw=2)
+    axes[0].set_title("Loss"); axes[0].legend(); axes[0].grid(True, alpha=0.3)
+    axes[1].plot(history["train_acc_bin"], label="train bin", lw=2)
+    axes[1].plot(history["ema_val_acc_bin"], label="EMA val bin", ls="--", lw=2)
+    axes[1].plot(history["ema_val_acc_sub"], label="EMA val sub", ls=":", lw=2)
+    axes[1].set_title("Accuracy"); axes[1].legend(); axes[1].grid(True, alpha=0.3)
+    axes[2].plot(history["ema_val_f1_bin"], label="EMA F1 bin", lw=2)
+    axes[2].plot(history["ema_val_f1_sub"], label="EMA F1 sub", ls="--", lw=2)
+    axes[2].set_title("F1"); axes[2].legend(); axes[2].grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(os.path.join(WORK_DIR, "curves.png"), dpi=130)
+    plt.savefig(os.path.join(wd, "curves.png"), dpi=130)
     plt.close()
-    print("Curves and heatmaps plotted successfully.")
-    
-    # Write Evaluation Report to file
-    report_path = os.path.join(WORK_DIR, "evaluation_report.md")
-    binary_rep_str = classification_report(y_bin, preds_bin, target_names=BINARY_NAMES, digits=4)
-    subclass_rep_str = classification_report(y_sub, preds_sub, target_names=SUBCLASS_NAMES, digits=4)
-    
-    report_content = f"""# VimHybrid Evaluation Report
+    print("Plots saved.")
+
+
+def _write_report(cfg, theta, knn_tau, maha_tau, energy_tau, n_feats,
+                  va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc,
+                  y_bin, y_sub, preds_bin, preds_sub):
+    path = os.path.join(cfg.train.work_dir, "evaluation_report.md")
+    bin_rep = classification_report(y_bin, preds_bin, target_names=cfg.binary_names, digits=4)
+    sub_rep = classification_report(y_sub, preds_sub, target_names=cfg.subclass_names, digits=4)
+
+    content = f"""# VimHybrid Evaluation Report
 
 ## 1. Threshold Calibration
-*   **Calibrated Classifier Boundary ($\\theta$)**: {calibrated_theta:.4f}
-*   **Calibrated KNN-OOD Rejection Threshold ($\\tau_{{\\text{{KNN}}}}$)**: {calibrated_tau_knn:.4f}
-*   **Reference Training Database**: {train_features_all.shape[0]} samples
+*   Classifier Boundary ($\\theta$): {theta:.4f}
+*   KNN-OOD Threshold ($\\tau_{{\\text{{KNN}}}}$): {knn_tau:.4f}
+*   Mahalanobis Threshold ($\\tau_{{\\text{{Maha}}}}$): {maha_tau:.4f}
+*   Energy Threshold ($\\tau_{{\\text{{Energy}}}}$): {energy_tau:.4f}
+*   Reference Database: {n_feats} samples
 
-## 2. Best Checkpoint Validation Metrics
-*   **Binary Accuracy**          = {va_bin:.4f}
-*   **Binary Balanced Accuracy** = {vbacc_bin:.4f}
-*   **Binary F1 (macro)**        = {vf1_bin:.4f}
-*   **Binary ROC AUC**           = {vauc:.4f}
-*   **Subclass Accuracy**        = {va_sub:.4f}
-*   **Subclass F1 (macro)**      = {vf1_sub:.4f}
+## 2. Validation Metrics
+*   Binary Accuracy          = {va_bin:.4f}
+*   Binary Balanced Accuracy = {vbacc:.4f}
+*   Binary F1 (macro)        = {vf1_bin:.4f}
+*   Binary ROC AUC           = {vauc:.4f}
+*   Subclass Accuracy        = {va_sub:.4f}
+*   Subclass F1 (macro)      = {vf1_sub:.4f}
 
 ## 3. Classification Reports
 
-### Binary Classification
+### Binary
 ```
-{binary_rep_str}
+{bin_rep}
 ```
 
-### Subclass Classification
+### Subclass
 ```
-{subclass_rep_str}
+{sub_rep}
 ```
 """
-    with open(report_path, "w") as f:
-        f.write(report_content)
-    print(f"Evaluation report written successfully to {report_path}")
+    with open(path, "w") as f:
+        f.write(content)
+    print(f"Report written to {path}")
 
+
+if __name__ == "__main__":
+    main()
