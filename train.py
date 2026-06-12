@@ -120,11 +120,17 @@ mask_te = test_df["filename"].apply(_file_exists)
 train_df = train_df[mask_tr].reset_index(drop=True)
 test_df  = test_df[mask_te].reset_index(drop=True)
 
-# Stratified Split
-sss = StratifiedShuffleSplit(n_splits=1, test_size=0.10, random_state=42)
-idx_tr, idx_val = next(sss.split(train_df.index, train_df["label"]))
+# Stratified Split (85% Train, 10% Val, 5% Calibration)
+sss_temp = StratifiedShuffleSplit(n_splits=1, test_size=0.15, random_state=42)
+idx_tr, idx_temp = next(sss_temp.split(train_df.index, train_df["label"]))
 df_tr = train_df.iloc[idx_tr].reset_index(drop=True)
-df_va = train_df.iloc[idx_val].reset_index(drop=True)
+df_temp = train_df.iloc[idx_temp].reset_index(drop=True)
+
+# Split 15% temp into 10% val (2/3 of temp) and 5% cal (1/3 of temp)
+sss_val_cal = StratifiedShuffleSplit(n_splits=1, test_size=1/3, random_state=42)
+idx_val, idx_cal = next(sss_val_cal.split(df_temp.index, df_temp["label"]))
+df_va = df_temp.iloc[idx_val].reset_index(drop=True)
+df_cal = df_temp.iloc[idx_cal].reset_index(drop=True)
 df_te = test_df.reset_index(drop=True)
 
 # ---- Helper for bounding box crop ----
@@ -229,13 +235,16 @@ PIN_MEM = torch.cuda.is_available()
 
 train_ds = VimHybridDataset(df_tr, IMG_DIR, out_size=IMG_SIZE, transform=train_tf)
 val_ds   = VimHybridDataset(df_va, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
+cal_ds   = VimHybridDataset(df_cal, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
 test_ds  = VimHybridDataset(df_te, IMG_DIR, out_size=IMG_SIZE, transform=val_tf, return_label=False)
 
 if SMOKE:
     df_tr_small = df_tr.sample(n=min(500, len(df_tr)), random_state=42).reset_index(drop=True)
     df_va_small = df_va.sample(n=min(100, len(df_va)), random_state=42).reset_index(drop=True)
+    df_cal_small = df_cal.sample(n=min(50, len(df_cal)), random_state=42).reset_index(drop=True)
     train_ds = VimHybridDataset(df_tr_small, IMG_DIR, out_size=IMG_SIZE, transform=train_tf)
     val_ds   = VimHybridDataset(df_va_small, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
+    cal_ds   = VimHybridDataset(df_cal_small, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
 
 labels_arr = np.array([RAW_TO_SUBCLASS[r] for r in train_ds.df.iloc[train_ds._valid_idx]["class"]])
 class_freq = np.bincount(labels_arr, minlength=6).astype(np.float64)
@@ -250,6 +259,9 @@ train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, sampler=sampler,
                           num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
                           persistent_workers=(NUM_WORKERS > 0), drop_last=True)
 val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False,
+                        num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
+                        persistent_workers=(NUM_WORKERS > 0))
+cal_loader = DataLoader(cal_ds, batch_size=BATCH_SIZE, shuffle=False,
                         num_workers=NUM_WORKERS, pin_memory=PIN_MEM,
                         persistent_workers=(NUM_WORKERS > 0))
 test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False,
@@ -286,16 +298,18 @@ class MBConv(nn.Module):
         )
         self.se = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(out_c, max(1, out_c // se_r), 1, 1, 0),
+            nn.Conv2d(hidden, max(1, hidden // se_r), 1, 1, 0),
             nn.SiLU(inplace=True),
-            nn.Conv2d(max(1, out_c // se_r), out_c, 1, 1, 0),
+            nn.Conv2d(max(1, hidden // se_r), hidden, 1, 1, 0),
             nn.Sigmoid(),
-        ) if use_se else nn.Identity()
+        ) if use_se else None
         self.drop_path = DropPath(drop_path)
 
     def forward(self, x):
-        out = self.proj(self.conv(x))
-        out = out * self.se(out)
+        features = self.conv(x)
+        if self.se is not None:
+            features = features * self.se(features)
+        out = self.proj(features)
         if self.use_res:
             out = x + self.drop_path(out)
         return out
@@ -404,15 +418,15 @@ class AlternatingMamba3Block(nn.Module):
         H = int(round(math.sqrt(L))); W = L // H
         assert H * W == L
         
-        x_rope = self.rope2d(x, H, W)
-        x_norm = self.norm(x_rope)
+        x_norm = self.norm(x)
+        x_rope = self.rope2d(x_norm, H, W)
         
         if self.scan_type == "horizontal":
-            y_fwd = self.mamba_fwd(x_norm)
-            y_bwd = self.mamba_bwd(x_norm.flip(1)).flip(1)
+            y_fwd = self.mamba_fwd(x_rope)
+            y_bwd = self.mamba_bwd(x_rope.flip(1)).flip(1)
             fused = y_fwd + y_bwd
         elif self.scan_type == "vertical":
-            x_2d = x_norm.view(B, H, W, D).transpose(1, 2).reshape(B, L, D)
+            x_2d = x_rope.view(B, H, W, D).transpose(1, 2).reshape(B, L, D)
             y_fwd = self.mamba_fwd(x_2d)
             y_bwd = self.mamba_bwd(x_2d.flip(1)).flip(1)
             fused = y_fwd + y_bwd
@@ -604,18 +618,9 @@ def joint_hierarchical_loss(logits, y_soft_sub, bin_labels, gamma=1.5, beta=1.0)
     total_loss = loss_sub + beta * focal_weight * loss_bin
     return total_loss.mean()
 
-# ---- Outlier Exposure (OE) Loss and Helmholtz Energy Helpers ----
+# ---- Energy scorer (kept for checkpoint backward-compat; not used in training) ----
 def compute_energy(logits, T=1.0):
-    # E(x) = -T * logsumexp(logits / T, dim=-1)
     return -T * torch.logsumexp(logits / T, dim=-1)
-
-def energy_outlier_exposure_loss(logits_id, logits_bg, margin_in=-3.0, margin_out=-1.2):
-    e_id = compute_energy(logits_id)
-    e_bg = compute_energy(logits_bg)
-    
-    loss_energy_id = torch.mean(F.relu(e_id - margin_in) ** 2)
-    loss_energy_bg = torch.mean(F.relu(margin_out - e_bg) ** 2)
-    return loss_energy_id + loss_energy_bg
 
 
 # ---- Optimization Setup ----
@@ -623,7 +628,12 @@ def make_param_groups(model, weight_decay=0.05):
     decay, nodecay = [], []
     for n, p in model.named_parameters():
         if not p.requires_grad: continue
-        if p.ndim == 1 or n.endswith("bias"):
+        if (
+            p.ndim == 1
+            or n.endswith("bias")
+            or getattr(p, "_no_weight_decay", False)
+            or "pos_embed" in n
+        ):
             nodecay.append(p)
         else:
             decay.append(p)
@@ -857,31 +867,21 @@ for ep in range(epoch_start, EPOCHS):
 print(f"\nTraining complete in {time.time()-t0:.1f}s. Best EMA F1-macro Binary = {best_f1_bin_macro:.4f}")
 
 # ---- Evaluation on best checkpoint ----
-if True:
-    print("\nEvaluating best checkpoint on held-out validation set...")
+if __name__ == "__main__":
+    print("\nEvaluating best checkpoint...")
     ck = torch.load(BEST_CKPT, weights_only=False)
     model_best = VimHybrid(num_classes=6, dim=192, d_state=32, expand=2, headdim=32, drop_path=0.0, use_mamba3=True).to(DEVICE)
     model_best.load_state_dict(ck["model"])
     model_best.eval()
     
-    calibrated_theta = ck.get("best_theta", 0.5)
-    print(f"Using calibrated threshold theta: {calibrated_theta:.2f}")
-    
-    vl, va_bin, va_sub, vbacc_bin, vf1_bin, vf1_sub, vauc, y_bin, y_sub, p_mil, probs, _ = validate(
-        model_best, val_loader, use_ema=False, tag="best-val", calibrated_theta=calibrated_theta
+    # 1. Calibrate theta on held-out calibration set
+    print("Calibrating classification threshold theta on held-out calibration set...")
+    _, _, _, _, _, _, _, y_bin_cal, y_sub_cal, p_mil_cal, probs_cal, calibrated_theta = validate(
+        model_best, cal_loader, use_ema=False, tag="cal", calibrated_theta=0.5
     )
+    print(f"Calibrated threshold theta: {calibrated_theta:.2f}")
     
-    preds_bin, preds_sub = predict_hierarchical(probs, calibrated_theta)
-    
-    print(f"\n=== Best (EMA) checkpoint validation results ===")
-    print(f"  Binary Accuracy          = {va_bin:.4f}")
-    print(f"  Binary Balanced Accuracy = {vbacc_bin:.4f}")
-    print(f"  Binary F1 (macro)        = {vf1_bin:.4f}")
-    print(f"  Binary ROC AUC           = {vauc:.4f}")
-    print(f"  Subclass Accuracy        = {va_sub:.4f}")
-    print(f"  Subclass F1 (macro)      = {vf1_sub:.4f}")
-    
-    # Extract training features for KNN-OOD
+    # 2. Extract training features for KNN-OOD
     print("\nExtracting reference training features for KNN-OOD...")
     model_best.return_features = True
     train_ds_eval = VimHybridDataset(df_tr_small if SMOKE else df_tr, IMG_DIR, out_size=IMG_SIZE, transform=val_tf)
@@ -899,35 +899,41 @@ if True:
     train_features_all = torch.cat(train_features_list).numpy()
     train_labels_all = torch.cat(train_labels_list).numpy()
     
-    # Extract validation features for KNN-OOD
-    print("Extracting validation features for KNN-OOD...")
-    val_features_list = []
+    # 3. Extract calibration features for KNN-OOD
+    print("Extracting calibration features for KNN-OOD...")
+    cal_features_list = []
     with torch.no_grad():
-        for batch_x, _, batch_y_sub in tqdm(val_loader, desc="Val Features"):
+        for batch_x, _, batch_y_sub in tqdm(cal_loader, desc="Cal Features"):
             batch_x = batch_x.to(DEVICE)
             with AMP_CTX():
                 feats = model_best(batch_x)
-            val_features_list.append(feats.float().cpu())
-    val_features_all = torch.cat(val_features_list).numpy()
+            cal_features_list.append(feats.float().cpu())
+    cal_features_all = torch.cat(cal_features_list).numpy()
     
     # Restore model state
     model_best.return_features = False
     
-    # Calibrate KNN threshold
+    # 4. Calibrate KNN threshold on calibration set
     k_neighbors = 5
     from sklearn.neighbors import NearestNeighbors
     # L2 normalize features
     train_features_norm = train_features_all / np.maximum(np.linalg.norm(train_features_all, axis=1, keepdims=True), 1e-9)
-    val_features_norm = val_features_all / np.maximum(np.linalg.norm(val_features_all, axis=1, keepdims=True), 1e-9)
+    cal_features_norm = cal_features_all / np.maximum(np.linalg.norm(cal_features_all, axis=1, keepdims=True), 1e-9)
     
     nbrs = NearestNeighbors(n_neighbors=k_neighbors, algorithm='auto').fit(train_features_norm)
-    distances, _ = nbrs.kneighbors(val_features_norm)
-    knn_distances_val = distances[:, k_neighbors - 1]
+    distances, _ = nbrs.kneighbors(cal_features_norm)
+    knn_distances_cal = distances[:, k_neighbors - 1]
     
-    calibrated_tau_knn = float(np.percentile(knn_distances_val, 95))
+    calibrated_tau_knn = float(np.percentile(knn_distances_cal, 95))
     print(f"Calibrated KNN-OOD threshold tau_knn (95% TPR) on L2 normalized features: {calibrated_tau_knn:.4f}")
     
-    # Overwrite best checkpoint with training feature DB and threshold
+    # 5. Evaluate on validation set
+    print("\nEvaluating best checkpoint on held-out validation set...")
+    vl, va_bin, va_sub, vbacc_bin, vf1_bin, vf1_sub, vauc, y_bin, y_sub, p_mil, probs, _ = validate(
+        model_best, val_loader, use_ema=False, tag="best-val", calibrated_theta=calibrated_theta
+    )
+
+    # 6. Overwrite best checkpoint with training feature DB, calibrated thresholds, and validation metrics
     torch.save({
         "epoch": ck.get("epoch", 39),
         "model": ck["model"],
@@ -935,9 +941,20 @@ if True:
         "best_theta": calibrated_theta,
         "train_features": train_features_all,
         "train_labels": train_labels_all,
-        "best_tau_knn": calibrated_tau_knn
+        "best_tau_knn": calibrated_tau_knn,
+        "best_acc_bin": va_bin,
+        "best_acc_sub": va_sub
     }, BEST_CKPT)
-    print("Reference training features and calibrated KNN-OOD threshold saved to best checkpoint.")
+    print("Reference training features and calibrated thresholds saved to best checkpoint.")
+    preds_bin, preds_sub = predict_hierarchical(probs, calibrated_theta)
+    
+    print(f"\n=== Best (EMA) checkpoint validation results ===")
+    print(f"  Binary Accuracy          = {va_bin:.4f}")
+    print(f"  Binary Balanced Accuracy = {vbacc_bin:.4f}")
+    print(f"  Binary F1 (macro)        = {vf1_bin:.4f}")
+    print(f"  Binary ROC AUC           = {vauc:.4f}")
+    print(f"  Subclass Accuracy        = {va_sub:.4f}")
+    print(f"  Subclass F1 (macro)      = {vf1_sub:.4f}")
     
     print("\nClassification report (Binary):")
     print(classification_report(y_bin, preds_bin, target_names=BINARY_NAMES, digits=4))
@@ -992,4 +1009,40 @@ if True:
     plt.savefig(os.path.join(WORK_DIR, "curves.png"), dpi=130)
     plt.close()
     print("Curves and heatmaps plotted successfully.")
+    
+    # Write Evaluation Report to file
+    report_path = os.path.join(WORK_DIR, "evaluation_report.md")
+    binary_rep_str = classification_report(y_bin, preds_bin, target_names=BINARY_NAMES, digits=4)
+    subclass_rep_str = classification_report(y_sub, preds_sub, target_names=SUBCLASS_NAMES, digits=4)
+    
+    report_content = f"""# VimHybrid Evaluation Report
+
+## 1. Threshold Calibration
+*   **Calibrated Classifier Boundary ($\\theta$)**: {calibrated_theta:.4f}
+*   **Calibrated KNN-OOD Rejection Threshold ($\\tau_{{\\text{{KNN}}}}$)**: {calibrated_tau_knn:.4f}
+*   **Reference Training Database**: {train_features_all.shape[0]} samples
+
+## 2. Best Checkpoint Validation Metrics
+*   **Binary Accuracy**          = {va_bin:.4f}
+*   **Binary Balanced Accuracy** = {vbacc_bin:.4f}
+*   **Binary F1 (macro)**        = {vf1_bin:.4f}
+*   **Binary ROC AUC**           = {vauc:.4f}
+*   **Subclass Accuracy**        = {va_sub:.4f}
+*   **Subclass F1 (macro)**      = {vf1_sub:.4f}
+
+## 3. Classification Reports
+
+### Binary Classification
+```
+{binary_rep_str}
+```
+
+### Subclass Classification
+```
+{subclass_rep_str}
+```
+"""
+    with open(report_path, "w") as f:
+        f.write(report_content)
+    print(f"Evaluation report written successfully to {report_path}")
 
