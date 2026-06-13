@@ -32,7 +32,7 @@ class VimHybrid(nn.Module):
 
     def __init__(self, num_classes: int = 6, dim: int = 192, d_state: int = 32,
                  expand: int = 2, headdim: int = 32, drop_path: float = 0.1,
-                 return_features: bool = False, use_mamba3: bool = True,
+                 return_features: bool = False,
                  num_scan_directions: int = 2, gem_p: float = 3.0):
         super().__init__()
         self.return_features = return_features
@@ -64,8 +64,7 @@ class VimHybrid(nn.Module):
         self.ssm_blocks = nn.Sequential(*[
             CrossDirectionalSSMBlock(
                 dim=dim, d_state=d_state, expand=expand, headdim=headdim,
-                drop_path=drop_path, use_mamba3=use_mamba3,
-                num_directions=num_scan_directions,
+                drop_path=drop_path, num_directions=num_scan_directions,
             )
             for _ in range(4)
         ])
@@ -106,6 +105,76 @@ class VimHybrid(nn.Module):
         if self.return_features:
             return pooled
         return self.head(self.dropout(pooled))
+
+    @torch.no_grad()
+    def extract_ood_features(self, x: torch.Tensor) -> dict:
+        """Extract multi-layer features for OOD detection.
+
+        Runs the full forward pass while collecting intermediate
+        representations from each CDSF block: gate weights, per-direction
+        scan outputs, and layer-wise pooled features.
+
+        Returns dict with:
+            "pooled": [B, dim] — standard GeM-pooled features
+            "logits": [B, num_classes] — classification logits
+            "gate_stats": [B, n_layers * n_dirs] — mean gate per direction per layer
+            "gate_entropy": [B, n_layers] — Shannon entropy of gate weights per layer
+            "layer_pools": [B, n_layers * dim] — GeM pool of each layer's fused output
+            "ood_vector": [B, ood_dim] — concatenated OOD feature vector
+        """
+        # Backbone + FPN
+        f_stem, f_s1, f_s2 = self.backbone(x)
+        feat = self.proj(f_s2) + self.s1_down(self.s1_proj(f_s1))
+        pe = F.interpolate(self.pos_embed, size=feat.shape[-2:],
+                           mode="bilinear", align_corners=False)
+        feat = feat + pe
+        B, C, H, W = feat.shape
+        tokens = feat.flatten(2).transpose(1, 2)
+
+        # Pass through CDSF blocks with intermediates
+        all_gates = []
+        all_layer_pools = []
+        for block in self.ssm_blocks:
+            tokens, intermediates = block(tokens, return_intermediates=True)
+            gate_w = intermediates["gate_weights"]     # [B, L, n_dirs]
+            fused = intermediates["fused"]              # [B, L, D]
+
+            # Gate statistics: mean gate weight per direction
+            all_gates.append(gate_w.mean(dim=1))        # [B, n_dirs]
+
+            # Layer-wise pooled features
+            layer_pool = self.pool(self.norm(fused))    # [B, dim]
+            all_layer_pools.append(layer_pool)
+
+        # Final pooled features + logits
+        final_pooled = self.pool(self.norm(tokens))     # [B, dim]
+        logits = self.head(final_pooled)                 # [B, num_classes]
+
+        # Gate stats: [B, n_layers * n_dirs]
+        gate_stats = torch.cat(all_gates, dim=1)
+
+        # Gate entropy per layer: H = -sum(p * log(p))
+        gate_entropies = []
+        for g in all_gates:
+            g_clamped = g.clamp(min=1e-7, max=1.0 - 1e-7)
+            entropy = -(g_clamped * torch.log(g_clamped)).sum(dim=-1)  # [B]
+            gate_entropies.append(entropy.unsqueeze(1))
+        gate_entropy = torch.cat(gate_entropies, dim=1)  # [B, n_layers]
+
+        # Layer pools: [B, n_layers * dim]
+        layer_pools = torch.cat(all_layer_pools, dim=1)
+
+        # Concatenated OOD vector
+        ood_vector = torch.cat([final_pooled, gate_stats, gate_entropy, layer_pools], dim=1)
+
+        return {
+            "pooled": final_pooled,
+            "logits": logits,
+            "gate_stats": gate_stats,
+            "gate_entropy": gate_entropy,
+            "layer_pools": layer_pools,
+            "ood_vector": ood_vector,
+        }
 
     def parameter_summary(self) -> str:
         n_params = sum(p.numel() for p in self.parameters())

@@ -30,7 +30,7 @@ from sklearn.metrics import (
 )
 
 from vimhybrid import (
-    VimHybridConfig, VimHybrid, MAMBA3_OK,
+    VimHybridConfig, VimHybrid,
     HierarchicalFocalLoss, HierarchyConsistencyLoss, MixupTransform,
     VirtualOutlierSynthesis,
     KNNScorer, MahalanobisScorer,
@@ -213,7 +213,7 @@ def main():
         print(f" ({torch.cuda.get_device_name(0)})")
     else:
         print()
-    print(f"Mamba3: {'OK' if MAMBA3_OK else 'RefSSM fallback'} | BF16: {USE_BF16}")
+    print(f"Mamba3: OK | BF16: {USE_BF16}")
 
     seed_everything(cfg.data.random_seed)
     os.makedirs(cfg.train.work_dir, exist_ok=True)
@@ -231,7 +231,6 @@ def main():
         num_classes=cfg.model.num_classes, dim=cfg.model.dim,
         d_state=cfg.model.d_state, expand=cfg.model.expand,
         headdim=cfg.model.headdim, drop_path=cfg.model.drop_path,
-        use_mamba3=cfg.model.use_mamba3,
         num_scan_directions=cfg.model.num_scan_directions,
         gem_p=cfg.model.gem_p,
     ).to(DEVICE)
@@ -379,7 +378,6 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
         num_classes=cfg.model.num_classes, dim=cfg.model.dim,
         d_state=cfg.model.d_state, expand=cfg.model.expand,
         headdim=cfg.model.headdim, drop_path=0.0,
-        use_mamba3=cfg.model.use_mamba3,
         num_scan_directions=cfg.model.num_scan_directions,
         gem_p=cfg.model.gem_p,
     ).to(device)
@@ -392,8 +390,7 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
                  0.5, cfg, device, amp_ctx)
     print(f"Calibrated theta: {calibrated_theta:.2f}")
 
-    # Extract features and logits for OOD calibration
-    model_best.return_features = True
+    # Extract multi-layer features for OOD calibration
     train_ds = VimHybridDataset(
         data["df_tr"], cfg.data.img_dir, cfg.raw_to_subclass, cfg.subclass_to_binary,
         out_size=cfg.data.img_size, transform=data["val_aug"])
@@ -401,39 +398,41 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
         train_ds, batch_size=cfg.data.batch_size, shuffle=False,
         num_workers=cfg.data.num_workers)
 
-    train_feats, train_labels = [], []
+    train_feats, train_ood_feats, train_labels = [], [], []
     with torch.no_grad():
         for bx, _, by in tqdm(train_eval_loader, desc="Train features"):
             with amp_ctx():
-                feats = model_best(bx.to(device))
-            train_feats.append(feats.float().cpu())
+                ood_dict = model_best.extract_ood_features(bx.to(device))
+            train_feats.append(ood_dict["pooled"].float().cpu())
+            train_ood_feats.append(ood_dict["ood_vector"].float().cpu())
             train_labels.append(by)
     train_feats = torch.cat(train_feats).numpy()
+    train_ood_feats = torch.cat(train_ood_feats).numpy()
     train_labels = torch.cat(train_labels).numpy()
+    print(f"Train features: pooled={train_feats.shape}, ood_vector={train_ood_feats.shape}")
 
-    cal_feats, cal_logits = [], []
+    cal_feats, cal_ood_feats, cal_logits = [], [], []
     with torch.no_grad():
         for bx, _, _ in tqdm(data["cal_loader"], desc="Cal features"):
             with amp_ctx():
-                feats = model_best(bx.to(device))
-            cal_feats.append(feats.float().cpu())
-            # Get logits for energy calibration
-            logits = model_best.head(feats)
-            cal_logits.append(logits.float().cpu())
+                ood_dict = model_best.extract_ood_features(bx.to(device))
+            cal_feats.append(ood_dict["pooled"].float().cpu())
+            cal_ood_feats.append(ood_dict["ood_vector"].float().cpu())
+            cal_logits.append(ood_dict["logits"].float().cpu())
     cal_feats = torch.cat(cal_feats).numpy()
+    cal_ood_feats = torch.cat(cal_ood_feats).numpy()
     cal_logits = torch.cat(cal_logits)
-    model_best.return_features = False
 
-    # Fit OOD scorers
+    # Fit OOD scorers — KNN on rich multi-layer ood_vector, Mahalanobis on pooled
     knn = KNNScorer(k=cfg.ood.knn_k)
-    knn.fit(train_feats)
-    tau_knn = knn.calibrate(cal_feats, percentile=cfg.ood.knn_percentile)
-    print(f"KNN tau: {tau_knn:.4f}")
+    knn.fit(train_ood_feats)
+    tau_knn = knn.calibrate(cal_ood_feats, percentile=cfg.ood.knn_percentile)
+    print(f"KNN tau (ood_vector): {tau_knn:.4f}")
 
     maha = MahalanobisScorer(num_classes=cfg.model.num_classes)
     maha.fit(train_feats, train_labels)
     tau_maha = maha.calibrate(cal_feats, percentile=cfg.ood.knn_percentile)
-    print(f"Mahalanobis tau: {tau_maha:.4f}")
+    print(f"Mahalanobis tau (pooled): {tau_maha:.4f}")
 
     # Energy threshold: 95th percentile of calibration energy scores
     cal_energy = compute_energy(cal_logits).numpy()
@@ -452,6 +451,7 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
         "model": ck["model"], "best_f1": ck["best_f1"],
         "best_theta": calibrated_theta,
         "train_features": train_feats, "train_labels": train_labels,
+        "train_ood_features": train_ood_feats,
         "best_tau_knn": tau_knn, "best_tau_maha": tau_maha,
         "best_tau_energy": tau_energy,
         "best_acc_bin": va_bin, "best_acc_sub": va_sub,

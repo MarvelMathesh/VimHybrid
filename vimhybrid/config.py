@@ -23,7 +23,6 @@ class ModelConfig:
     expand: int = 2
     headdim: int = 32
     drop_path: float = 0.10
-    use_mamba3: bool = True
     num_scan_directions: int = 2
 
     # GeM pooling

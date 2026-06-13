@@ -1,10 +1,10 @@
 """VimHybrid: CNN-SSM hybrid for hierarchical open-set vehicle recognition.
 
-Final architecture: CDSF (2-dir) + GeM + 2-level FPN + consistency loss +
+Final architecture: CDSF (2-dir Mamba3) + GeM + 2-level FPN + consistency loss +
 VOS training regularization + KNN/Mahalanobis/Energy OOD scoring.
 """
 from .config import VimHybridConfig, ModelConfig, DataConfig, TrainConfig, OODConfig
-from .models import VimHybrid, MAMBA3_OK
+from .models import VimHybrid
 from .losses import HierarchicalFocalLoss, HierarchyConsistencyLoss, MixupTransform, VirtualOutlierSynthesis
 from .ood import KNNScorer, MahalanobisScorer, EnsembleOODScorer
 from .calibration import (
@@ -15,7 +15,7 @@ __version__ = "1.0.0"
 
 __all__ = [
     "VimHybridConfig", "ModelConfig", "DataConfig", "TrainConfig", "OODConfig",
-    "VimHybrid", "MAMBA3_OK",
+    "VimHybrid",
     "HierarchicalFocalLoss", "HierarchyConsistencyLoss", "MixupTransform",
     "VirtualOutlierSynthesis",
     "KNNScorer", "MahalanobisScorer", "EnsembleOODScorer",

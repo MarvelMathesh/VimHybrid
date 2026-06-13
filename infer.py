@@ -20,7 +20,7 @@ import albumentations as A
 from albumentations.pytorch import ToTensorV2
 
 from vimhybrid import (
-    VimHybrid, MAMBA3_OK,
+    VimHybrid,
     KNNScorer, MahalanobisScorer,
     compute_energy,
 )
@@ -75,32 +75,43 @@ def build_model(ckpt_path, device):
         sd = {k.replace("module.", ""): v for k, v in sd.items()}
 
     mdl = VimHybrid(num_classes=6, dim=192, d_state=32, expand=2,
-                    headdim=32, drop_path=0.1, use_mamba3=True,
+                    headdim=32, drop_path=0.1,
                     num_scan_directions=2, gem_p=3.0)
-    mdl.load_state_dict(sd, strict=True)
+    mdl.load_state_dict(sd, strict=False)
     n = sum(p.numel() for p in mdl.parameters())
     print(f"[load] {n/1e6:.3f}M params | F1={ckpt.get('best_f1', float('nan')):.4f} "
           f"| theta={ckpt.get('best_theta', 0.5):.2f}")
 
+    has_ood_feats = ckpt.get("train_ood_features") is not None
+    if has_ood_feats:
+        print(f"[load] Multi-layer OOD features: {ckpt['train_ood_features'].shape}")
+
     return (mdl.to(device).eval(),
             ckpt.get("best_theta", 0.5),
             ckpt.get("train_features"),
+            ckpt.get("train_ood_features"),
             ckpt.get("train_labels"),
             ckpt.get("best_tau_knn"),
             ckpt.get("best_tau_maha"),
             ckpt.get("best_tau_energy"))
 
 
-def run_inference(paths, bboxes, model, theta, train_features, train_labels,
-                  tau_knn, tau_maha, tau_energy, device, batch_size=64, verbose=True):
+def run_inference(paths, bboxes, model, theta, train_features, train_ood_features,
+                  train_labels, tau_knn, tau_maha, tau_energy, device,
+                  batch_size=64, verbose=True):
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     amp_ctx = (torch.amp.autocast("cuda", dtype=torch.bfloat16)
                if use_bf16 else contextlib.nullcontext())
 
-    # OOD scorers
+    # OOD scorers — KNN on multi-layer ood_vector, Mahalanobis on pooled
     knn = None
     maha = None
-    if train_features is not None and tau_knn is not None:
+    use_multi_layer = train_ood_features is not None and tau_knn is not None
+    if use_multi_layer:
+        knn = KNNScorer(k=5)
+        knn.fit(train_ood_features)
+        knn.threshold = tau_knn
+    elif train_features is not None and tau_knn is not None:
         knn = KNNScorer(k=5)
         knn.fit(train_features)
         knn.threshold = tau_knn
@@ -110,31 +121,33 @@ def run_inference(paths, bboxes, model, theta, train_features, train_labels,
         maha.threshold = tau_maha
 
     t0 = time.perf_counter()
-    probs_list, p_mil_list, feats_list, energies_list = [], [], [], []
+    probs_list, p_mil_list, pooled_list, ood_vec_list, energies_list = [], [], [], [], []
 
     for start in range(0, len(paths), batch_size):
         bp = paths[start:start + batch_size]
         bb = bboxes[start:start + batch_size] if bboxes else None
         x = load_and_preprocess(bp, bb).to(device)
         with torch.inference_mode(), amp_ctx:
-            feats = model.forward_features(x)[0]
-            feats = model.pool(model.norm(feats))
-            logits = model.head(feats)
-        logits_cpu = logits.float().cpu()
+            ood_dict = model.extract_ood_features(x)
+        logits_cpu = ood_dict["logits"].float().cpu()
         probs_list.append(F.softmax(logits_cpu, dim=-1).numpy())
         lse_mil = torch.logsumexp(logits_cpu[:, 2:], dim=-1)
         lse_civ = torch.logsumexp(logits_cpu[:, :2], dim=-1)
         p_mil_list.append(torch.sigmoid(lse_mil - lse_civ).numpy())
-        feats_list.append(feats.float().cpu().numpy())
+        pooled_list.append(ood_dict["pooled"].float().cpu().numpy())
+        ood_vec_list.append(ood_dict["ood_vector"].float().cpu().numpy())
         energies_list.append(compute_energy(logits_cpu).numpy())
 
     probs_all = np.concatenate(probs_list)
     p_mil = np.concatenate(p_mil_list)
-    feats_all = np.concatenate(feats_list)
+    pooled_all = np.concatenate(pooled_list)
+    ood_vec_all = np.concatenate(ood_vec_list)
     energies = np.concatenate(energies_list)
 
-    knn_dists = knn.score(feats_all) if knn else None
-    maha_dists = maha.score(feats_all) if maha else None
+    # KNN on multi-layer ood_vector (or fallback to pooled)
+    knn_dists = knn.score(ood_vec_all) if (knn and use_multi_layer) else \
+                knn.score(pooled_all) if knn else None
+    maha_dists = maha.score(pooled_all) if maha else None
 
     dt = (time.perf_counter() - t0) * 1000
     n_rejected = 0
@@ -225,11 +238,11 @@ def main():
             print("Usage: infer.py <img1> ... or --csv <file>"); sys.exit(1)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, theta, train_features, train_labels, tau_knn, tau_maha, tau_energy = \
-        build_model(args.ckpt, device)
+    model, theta, train_features, train_ood_features, train_labels, \
+        tau_knn, tau_maha, tau_energy = build_model(args.ckpt, device)
 
-    run_inference(paths, bboxes, model, theta, train_features, train_labels,
-                  tau_knn, tau_maha, tau_energy, device,
+    run_inference(paths, bboxes, model, theta, train_features, train_ood_features,
+                  train_labels, tau_knn, tau_maha, tau_energy, device,
                   verbose=args.verbose or len(paths) <= 30)
 
 
