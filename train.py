@@ -439,9 +439,9 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
     tau_energy = float(np.percentile(cal_energy, cfg.ood.knn_percentile))
     print(f"Energy tau: {tau_energy:.4f}")
 
-    # Evaluate
-    vl, va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc, y_bin, y_sub, _, probs, _ = \
-        validate(model_best, data["val_loader"], False, None, "best-val",
+    # Final evaluation on TEST set (val is for model selection only)
+    tel, te_bin, te_sub, te_bacc, te_f1_bin, te_f1_sub, te_auc, y_bin, y_sub, _, probs, _ = \
+        validate(model_best, data["test_loader"], False, None, "test",
                  calibrated_theta, cfg, device, amp_ctx)
     preds_bin, preds_sub = predict_hierarchical(probs, calibrated_theta)
 
@@ -454,24 +454,25 @@ def evaluate_best(cfg, data, device, amp_ctx, history):
         "train_ood_features": train_ood_feats,
         "best_tau_knn": tau_knn, "best_tau_maha": tau_maha,
         "best_tau_energy": tau_energy,
-        "best_acc_bin": va_bin, "best_acc_sub": va_sub,
+        "test_acc_bin": te_bin, "test_acc_sub": te_sub,
     }, cfg.train.best_ckpt)
 
     # Print results
-    print(f"\n=== Validation Results ===")
-    print(f"  Binary Acc     = {va_bin:.4f}")
-    print(f"  Binary Bal Acc = {vbacc:.4f}")
-    print(f"  Binary F1      = {vf1_bin:.4f}")
-    print(f"  Binary AUC     = {vauc:.4f}")
-    print(f"  Subclass Acc   = {va_sub:.4f}")
-    print(f"  Subclass F1    = {vf1_sub:.4f}")
+    print(f"\n=== Test Set Results ===")
+    print(f"  Binary Acc     = {te_bin:.4f}")
+    print(f"  Binary Bal Acc = {te_bacc:.4f}")
+    print(f"  Binary F1      = {te_f1_bin:.4f}")
+    print(f"  Binary AUC     = {te_auc:.4f}")
+    print(f"  Subclass Acc   = {te_sub:.4f}")
+    print(f"  Subclass F1    = {te_f1_sub:.4f}")
     print(f"\n{classification_report(y_bin, preds_bin, target_names=cfg.binary_names, digits=4)}")
     print(classification_report(y_sub, preds_sub, target_names=cfg.subclass_names, digits=4))
 
     # Plots
     _generate_plots(cfg, history, y_bin, y_sub, preds_bin, preds_sub)
     _write_report(cfg, calibrated_theta, tau_knn, tau_maha, tau_energy,
-                  train_feats.shape[0], va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc,
+                  train_feats.shape[0], te_bin, te_sub, te_bacc, te_f1_bin,
+                  te_f1_sub, te_auc,
                   y_bin, y_sub, preds_bin, preds_sub)
 
 
@@ -528,7 +529,7 @@ def _generate_plots(cfg, history, y_bin, y_sub, preds_bin, preds_sub):
 
 
 def _write_report(cfg, theta, knn_tau, maha_tau, energy_tau, n_feats,
-                  va_bin, va_sub, vbacc, vf1_bin, vf1_sub, vauc,
+                  te_bin, te_sub, te_bacc, te_f1_bin, te_f1_sub, te_auc,
                   y_bin, y_sub, preds_bin, preds_sub):
     path = os.path.join(cfg.train.work_dir, "evaluation_report.md")
     bin_rep = classification_report(y_bin, preds_bin, target_names=cfg.binary_names, digits=4)
@@ -543,13 +544,13 @@ def _write_report(cfg, theta, knn_tau, maha_tau, energy_tau, n_feats,
 *   Energy Threshold ($\\tau_{{\\text{{Energy}}}}$): {energy_tau:.4f}
 *   Reference Database: {n_feats} samples
 
-## 2. Validation Metrics
-*   Binary Accuracy          = {va_bin:.4f}
-*   Binary Balanced Accuracy = {vbacc:.4f}
-*   Binary F1 (macro)        = {vf1_bin:.4f}
-*   Binary ROC AUC           = {vauc:.4f}
-*   Subclass Accuracy        = {va_sub:.4f}
-*   Subclass F1 (macro)      = {vf1_sub:.4f}
+## 2. Test Set Metrics
+*   Binary Accuracy          = {te_bin:.4f}
+*   Binary Balanced Accuracy = {te_bacc:.4f}
+*   Binary F1 (macro)        = {te_f1_bin:.4f}
+*   Binary ROC AUC           = {te_auc:.4f}
+*   Subclass Accuracy        = {te_sub:.4f}
+*   Subclass F1 (macro)      = {te_f1_sub:.4f}
 
 ## 3. Classification Reports
 

@@ -269,7 +269,7 @@ def build_dataloaders(
     test_ds = VimHybridDataset(
         df_te, dc.img_dir, raw_to_sub, sub_to_bin,
         out_size=dc.img_size, transform=val_aug, bbox_pad_frac=dc.bbox_pad_frac,
-        return_label=False,
+        return_label=True,
     )
 
     # Weighted random sampler for class balance
