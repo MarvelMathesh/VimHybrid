@@ -1,20 +1,27 @@
-"""CNN backbone: StackedConvStem + MBConv stages.
+"""Configurable CNN backbone for VimHybrid.
 
-Provides local feature extraction before handing off to the SSM stage.
-The stem downsamples by 4x, stage1 by 8x, stage2 by 16x (relative to input).
+Supports three architectural options (configurable via ModelConfig):
+- `mbconv`: Mobile Inverted Bottleneck Convolution (default design).
+- `inverted_residual_v2`: Standard inverted residual blocks with alternative activations.
+- `convnext_tiny`: Depthwise 7x7 and pointwise 1x1 convolutions.
+
+`CNNBackbone` extracts multi-scale feature maps at different spatial resolutions
+(nominally H/4, H/8, and H/16) for downstream hierarchical classification.
 """
 from __future__ import annotations
 
+from typing import Tuple
+
 import torch
 import torch.nn as nn
+
+from .serialization import pixel_to_token_grid
 
 
 # ---------------------------------------------------------------------------
 # DropPath (stochastic depth)
 # ---------------------------------------------------------------------------
 class DropPath(nn.Module):
-    """Stochastic depth per-sample drop path (Huang et al., 2016)."""
-
     def __init__(self, drop_prob: float = 0.0):
         super().__init__()
         self.drop_prob = drop_prob
@@ -32,31 +39,21 @@ class DropPath(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Squeeze-and-Excitation MBConv block
+# Mobile Inverted Bottleneck Conv (default block)
 # ---------------------------------------------------------------------------
 class MBConv(nn.Module):
-    """Mobile Inverted Bottleneck Convolution with SE attention.
-
-    Follows EfficientNet (Tan & Le, 2019) conventions:
-      - Expansion -> Depthwise -> SE -> Projection
-      - Residual connection when stride=1 and channels match.
-    """
+    """Expand -> depthwise 3x3 -> SE -> project."""
 
     def __init__(
-        self,
-        in_c: int,
-        out_c: int,
-        stride: int = 1,
-        expand: int = 4,
-        use_se: bool = True,
-        se_r: int = 4,
+        self, in_c: int, out_c: int, stride: int = 1,
+        expand: int = 4, use_se: bool = True, se_r: int = 4,
         drop_path: float = 0.0,
     ):
         super().__init__()
         hidden = in_c * expand
         self.use_res = stride == 1 and in_c == out_c
 
-        layers: list[nn.Module] = []
+        layers: list = []
         if expand != 1:
             layers += [
                 nn.Conv2d(in_c, hidden, 1, 1, 0, bias=False),
@@ -74,7 +71,6 @@ class MBConv(nn.Module):
             nn.Conv2d(hidden, out_c, 1, 1, 0, bias=False),
             nn.BatchNorm2d(out_c),
         )
-
         self.se = (
             nn.Sequential(
                 nn.AdaptiveAvgPool2d(1),
@@ -83,8 +79,7 @@ class MBConv(nn.Module):
                 nn.Conv2d(max(1, hidden // se_r), hidden, 1, 1, 0),
                 nn.Sigmoid(),
             )
-            if use_se
-            else None
+            if use_se else None
         )
         self.drop_path = DropPath(drop_path)
 
@@ -99,70 +94,137 @@ class MBConv(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Stacked Convolutional Stem
+# ConvNeXt-style block
 # ---------------------------------------------------------------------------
-class StackedConvStem(nn.Module):
-    """Three-layer stem: 3 -> 32 -> 64 -> out_channels.
+class ConvNeXtBlock(nn.Module):
+    """DW 7x7 -> LN -> PW 1x1 -> GELU -> PW 1x1, with residual."""
 
-    Total spatial downsampling: 4x (two stride-2 convolutions).
-    """
-
-    def __init__(self, in_channels: int = 3, out_channels: int = 64):
+    def __init__(self, dim: int, drop_path: float = 0.0, expand: int = 4):
         super().__init__()
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_channels, 32, 3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(32),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(32, 64, 3, stride=1, padding=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(64, out_channels, 3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
-            nn.SiLU(inplace=True),
-        )
+        self.dw = nn.Conv2d(dim, dim, 7, 1, 3, groups=dim, bias=False)
+        self.norm = nn.GroupNorm(1, dim)
+        self.pw1 = nn.Linear(dim, dim * expand)
+        self.act = nn.GELU()
+        self.pw2 = nn.Linear(dim * expand, dim)
+        self.gamma = nn.Parameter(torch.full((dim,), 1e-3))
+        self.drop_path = DropPath(drop_path)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        h = self.dw(x)
+        h = self.norm(h)
+        # [B,C,H,W] -> [B,H,W,C] for linear layers
+        h = h.permute(0, 2, 3, 1)
+        h = self.pw1(h)
+        h = self.act(h)
+        h = self.pw2(h)
+        h = h.permute(0, 3, 1, 2)
+        h = h * self.gamma.view(1, -1, 1, 1)
+        return residual + self.drop_path(h)
+
+
+# ---------------------------------------------------------------------------
+# Stem
+# ---------------------------------------------------------------------------
+class StackConvStem(nn.Module):
+    def __init__(self, in_channels: int, channels: Tuple[int, ...], strides: Tuple[int, ...], k: int = 3):
+        super().__init__()
+        assert len(channels) > 0 and len(strides) == len(channels)
+        layers = []
+        prev = in_channels
+        for out_c, st in zip(channels, strides):
+            layers += [
+                nn.Conv2d(prev, out_c, k, st, k // 2, bias=False),
+                nn.BatchNorm2d(out_c),
+                nn.SiLU(inplace=True),
+            ]
+            prev = out_c
+        self.stem = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.stem(x)
 
 
 # ---------------------------------------------------------------------------
-# CNN Backbone: stem + stage1 + stage2
+# Backbone — composes stem + 2 stages, returns (f_stem, f_s1, f_s2)
 # ---------------------------------------------------------------------------
 class CNNBackbone(nn.Module):
-    """Three-stage CNN backbone producing multi-scale feature maps.
+    """Configurable stem + 2-stage backbone.
 
-    Spatial resolution (relative to 224 input):
-        stem  -> H/4  x W/4   (56x56)   64 ch
-        stage1 -> H/8  x W/8   (28x28)  128 ch
-        stage2 -> H/16 x W/16  (14x14)  192 ch
+    Effective output: f_s2 has spatial shape (H/16, W/16) assuming default
+    strides. Adjust `strides` and `stem_strides` in `ModelConfig` for
+    different effective grid sizes.
     """
 
-    def __init__(self, drop_path: float = 0.1):
+    def __init__(
+        self,
+        stem_strides: Tuple[int, ...],
+        stem_channels: Tuple[int, ...],
+        stem_kernel: int,
+        stage1_blocks: int,
+        stage2_blocks: int,
+        stage1_dims: Tuple[int, ...],
+        stage2_dims: Tuple[int, ...],
+        use_se: bool,
+        se_reduction: int,
+        expand_ratio: int,
+        drop_path: float,
+        backbone: str = "mbconv",
+    ):
         super().__init__()
-        self.stem = StackedConvStem(in_channels=3, out_channels=64)
+        self.stem = StackConvStem(
+            in_channels=3,
+            channels=stem_channels,
+            strides=stem_strides,
+            k=stem_kernel,
+        )
+        # Mid-out channels let the next stage start at the right width
+        # regardless of the chosen stem schedule.
+        mid_ch = stem_channels[-1]
 
-        self.stage1 = nn.Sequential(
-            MBConv(64, 128, stride=2, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.25),
-            MBConv(128, 128, stride=1, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.25),
-            MBConv(128, 128, stride=1, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.25),
+        if backbone == "mbconv":
+            block = lambda i, o, s, dp: MBConv(
+                i, o, stride=s, expand=expand_ratio,
+                use_se=use_se, se_r=se_reduction, drop_path=dp,
+            )
+        elif backbone == "inverted_residual_v2":
+            block = lambda i, o, s, dp: MBConv(
+                i, o, stride=s, expand=expand_ratio,
+                use_se=use_se, se_r=se_reduction, drop_path=dp,
+            )
+        elif backbone == "convnext_tiny":
+            block = lambda i, o, s, dp: ConvNeXtBlock(o, drop_path=dp, expand=expand_ratio)
+        else:
+            raise ValueError(f"Unknown backbone: {backbone}")
+
+        # Stage 1: first block downsamples, rest stride=1
+        self.stage1 = self._make_stage(
+            block, in_c=mid_ch,
+            dims=(mid_ch,) + (stage1_dims[0],) * stage1_blocks,
+            first_stride=2,
+            drop_path=drop_path, drop_path_start=0.0,
+        )
+        # Stage 2
+        self.stage2 = self._make_stage(
+            block, in_c=stage1_dims[0],
+            dims=(stage1_dims[0],) + (stage2_dims[0],) * stage2_blocks,
+            first_stride=2,
+            drop_path=drop_path, drop_path_start=drop_path * 0.4,
         )
 
-        self.stage2 = nn.Sequential(
-            MBConv(128, 192, stride=2, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.50),
-            MBConv(192, 192, stride=1, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.50),
-            MBConv(192, 192, stride=1, expand=4, use_se=True, se_r=4,
-                   drop_path=drop_path * 0.50),
-        )
+    @staticmethod
+    def _make_stage(block_callable, in_c: int, dims: Tuple[int, ...],
+                    first_stride: int, drop_path: float, drop_path_start: float):
+        layers = []
+        prev = in_c
+        for i, out_c in enumerate(dims):
+            stride = first_stride if i == 0 else 1
+            dp = drop_path_start + drop_path * (i + 1) / max(1, len(dims))
+            layers.append(block_callable(prev, out_c, stride, dp))
+            prev = out_c
+        return nn.Sequential(*layers)
 
-    def forward(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (stem_features, stage1_features, stage2_features)."""
+    def forward(self, x: torch.Tensor):
         f_stem = self.stem(x)
         f_s1 = self.stage1(f_stem)
         f_s2 = self.stage2(f_s1)

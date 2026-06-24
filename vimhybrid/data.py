@@ -1,10 +1,10 @@
-"""Dataset, augmentations, and DataLoader utilities for VimHybrid.
+"""Dataset, data augmentation, and data loader configurations.
 
 Provides:
-  - VimHybridDataset: Loads images with bounding-box cropping and labels.
-  - Augmentation pipelines (train/val) using albumentations.
-  - Stratified train/val/cal/test splits.
-  - WeightedRandomSampler for class-balanced training.
+- VimHybridDataset: Image dataset class supporting bounding-box crops.
+- Custom Albumentations pipelines for training and validation.
+- Stratified shuffle splitting for training, validation, calibration, and test data.
+- Weighted random sampling to address class imbalance.
 """
 from __future__ import annotations
 

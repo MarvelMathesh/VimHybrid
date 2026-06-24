@@ -1,12 +1,12 @@
-"""VimHybrid model subpackage."""
+"""VimHybrid model definitions."""
 from .vimhybrid import VimHybrid
-from .backbone import CNNBackbone, MBConv, StackedConvStem, DropPath
-from .ssm import CrossDirectionalSSMBlock
-from .pooling import GeMPooling
+from .backbone import (
+    CNNBackbone, MBConv, ConvNeXtBlock, StackConvStem, DropPath,
+)
+from .ssm import VimHybridSSMBlock, VimHybridSSMStack
 
 __all__ = [
     "VimHybrid",
-    "CNNBackbone", "MBConv", "StackedConvStem", "DropPath",
-    "CrossDirectionalSSMBlock",
-    "GeMPooling",
+    "CNNBackbone", "MBConv", "ConvNeXtBlock", "StackConvStem", "DropPath",
+    "VimHybridSSMBlock", "VimHybridSSMStack",
 ]

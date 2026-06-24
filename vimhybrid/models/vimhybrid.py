@@ -1,189 +1,217 @@
-"""VimHybrid: CNN-SSM hybrid for hierarchical open-set vehicle recognition.
+"""VimHybrid: Configurable CNN-SSM hybrid architecture for fine-grained vehicle classification.
 
-Architecture:
-  CNNBackbone (stem + MBConv stages) -> 2-level FPN skip -> CDSF blocks ->
-  GeM pooling -> classification head.
+state-space model (SSM) and convolutional neural network
+(CNN) hybrid designed for hierarchical multi-class categorization.
 
-Supports return_features=True for OOD scoring.
+Features:
+- Configurable backbone stages, normalization methods, and serialization grids via `ModelConfig`.
+- Hierarchical classification logic separating civilian and military vehicle domains.
+- Flexible feature representation, spatial routing, and multi-head outputs.
+
+Output Shape Contract:
+    forward(x, return_features=False) -> logits [B, 6] (6 subclass logits)
+    forward(x, return_features=True)  -> pooled features [B, D]
+    forward(x, return_heads=True)     -> dict containing:
+                                            - "sub_logits": subclass logits [B, 6]
+                                            - "binary_logits": binary domain logits [B, 2]
+                                            - "pooled": pooled features [B, D]
 """
 from __future__ import annotations
 
 from collections import OrderedDict
+from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .backbone import CNNBackbone
-from .ssm import CrossDirectionalSSMBlock
-from .pooling import GeMPooling
+from .ssm import VimHybridSSMStack
+from .pooling import GeMPool, AttentionPool, CLSGeMPool, build_pool
 
 
+def _mlp_head(in_dim: int, hidden: int, out_dim: int, dropout: float) -> nn.Module:
+    if hidden <= 0:
+        return nn.Sequential(nn.Dropout(dropout), nn.Linear(in_dim, out_dim))
+    return nn.Sequential(
+        nn.Dropout(dropout),
+        nn.Linear(in_dim, hidden),
+        nn.SiLU(inplace=True),
+        nn.Dropout(dropout),
+        nn.Linear(hidden, out_dim),
+    )
+
+
+# ---------------------------------------------------------------------------
+# VimHybrid Architecture
+# ---------------------------------------------------------------------------
 class VimHybrid(nn.Module):
-    """VimHybrid: compact CNN-SSM hybrid for hierarchical open-set recognition.
+    """Hierarchical CNN-SSM hybrid model."""
 
-    Final architecture (best-performing configuration):
-      - CNN backbone: stem (4x down) + stage1 (8x) + stage2 (16x)
-      - 2-level FPN skip: stage1 -> SSM stage via 1x1 conv + avgpool
-      - 4x CrossDirectionalSSMBlock (2-directional gated scan)
-      - GeM pooling (learnable p)
-      - Linear classification head with dropout
-    """
-
-    def __init__(self, num_classes: int = 6, dim: int = 192, d_state: int = 32,
-                 expand: int = 2, headdim: int = 32, drop_path: float = 0.1,
-                 return_features: bool = False,
-                 num_scan_directions: int = 2, gem_p: float = 3.0):
+    def __init__(self, model_cfg=None, drop_path: float = 0.10, dropout: float = 0.20):
         super().__init__()
-        self.return_features = return_features
-        self.dim = dim
+        if model_cfg is None:
+            from ..config import ModelConfig
+            model_cfg = ModelConfig()
+        model_cfg._validate()
+        cfg = model_cfg
+        # ----------------------- backbone -----------------------
+        self.backbone = CNNBackbone(
+            stem_strides=cfg.stem_strides,
+            stem_channels=cfg.stem_channels,
+            stem_kernel=cfg.stem_kernel,
+            stage1_blocks=cfg.stage1_blocks,
+            stage2_blocks=cfg.stage2_blocks,
+            stage1_dims=cfg.stage1_dims,
+            stage2_dims=cfg.stage2_dims,
+            use_se=cfg.use_se,
+            se_reduction=cfg.se_reduction,
+            expand_ratio=cfg.expand_ratio,
+            drop_path=drop_path,
+            backbone=cfg.backbone,
+        )
 
-        # CNN backbone
-        self.backbone = CNNBackbone(drop_path=drop_path)
-
-        # FPN skip: stage1 (128ch) -> dim, downsample 2x
+        # ----------------------- head projections -----------------------
         self.s1_proj = nn.Sequential(
-            nn.Conv2d(128, dim, 1, bias=False),
-            nn.BatchNorm2d(dim),
+            nn.Conv2d(cfg.stage1_dims[0], cfg.dim, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(cfg.dim),
             nn.SiLU(inplace=True),
-        )
-        self.s1_down = nn.AvgPool2d(kernel_size=2, stride=2)
-
-        # Stage2 projection: 192 -> dim
+        ) if cfg.fpn else None
+        self.s1_down = nn.AvgPool2d(2, 2) if cfg.fpn else None
         self.proj = nn.Sequential(
-            nn.Conv2d(192, dim, 1, 1, 0, bias=False),
-            nn.BatchNorm2d(dim),
+            nn.Conv2d(cfg.stage2_dims[0], cfg.dim, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(cfg.dim),
             nn.SiLU(inplace=True),
         )
 
-        # Learnable positional embedding
-        self.pos_embed = nn.Parameter(torch.zeros(1, dim, 14, 14))
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        # ----------------------- positional encoding -----------------------
+        if cfg.use_learned_pe:
+            self.pos_embed = nn.Parameter(torch.zeros(1, cfg.dim, cfg.final_grid, cfg.final_grid))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            self.register_parameter("pos_embed", None)
 
-        # CDSF blocks
-        self.ssm_blocks = nn.Sequential(*[
-            CrossDirectionalSSMBlock(
-                dim=dim, d_state=d_state, expand=expand, headdim=headdim,
-                drop_path=drop_path, num_directions=num_scan_directions,
-            )
-            for _ in range(4)
-        ])
+        # ----------------------- SSM stack -----------------------
+        self.ssm = VimHybridSSMStack(
+            num_blocks=cfg.num_ssm_blocks,
+            final_grid=cfg.final_grid,
+            dim=cfg.dim,
+            d_state=cfg.d_state,
+            expand=cfg.expand,
+            head_dim=cfg.head_dim,
+            rope_fraction=cfg.rope_fraction,
+            use_outproj_norm=cfg.use_outproj_norm,
+            num_scan_directions=cfg.num_scan_directions,
+            serialization=cfg.serialization,
+            use_gate=cfg.use_gate,
+            gate_init=cfg.gate_init,
+            gate_warmup_epochs=cfg.gate_warmup_epochs,
+            pre_ssm_window_attn=cfg.pre_ssm_window_attn,
+            pre_ssm_window=cfg.pre_ssm_window,
+            drop_path=drop_path,
+            norm_kind=cfg.norm_kind,
+        )
 
-        self.norm = nn.LayerNorm(dim)
-        self.pool = GeMPooling(p=gem_p, learnable=True)
-        self.dropout = nn.Dropout(0.2)
-        self.head = nn.Linear(dim, num_classes)
+        self.norm = nn.LayerNorm(cfg.dim)
+
+        # ----------------------- pool -----------------------
+        if cfg.pool == "gem":
+            feat_dim = cfg.dim
+            self.pool = GeMPool(p=cfg.gem_p_init, learnable=cfg.gem_p_learnable)
+        elif cfg.pool == "mean":
+            feat_dim = cfg.dim
+            self.pool = lambda x: x.mean(dim=1)
+        elif cfg.pool == "max":
+            feat_dim = cfg.dim
+            self.pool = lambda x: x.max(dim=1).values
+        elif cfg.pool == "attention":
+            feat_dim = cfg.dim
+            self.pool = AttentionPool(dim=cfg.dim, num_heads=4)
+        elif cfg.pool == "cls_gem":
+            feat_dim = cfg.dim * 2
+            self.pool = CLSGeMPool(dim=cfg.dim, gem_p=cfg.gem_p_init)
+        else:
+            raise ValueError(cfg.pool)
+        self._feat_dim = feat_dim
+
+        self.dropout = nn.Dropout(dropout)
+
+        # ----------------------- heads -----------------------
+        if cfg.head == "two_head_shared_backbone":
+            self.sub_head = _mlp_head(feat_dim, cfg.subclass_hidden, cfg.num_classes, dropout)
+            self.bin_head = _mlp_head(feat_dim, cfg.binary_hidden, cfg.num_binary_classes, dropout)
+        elif cfg.head == "single_6class":
+            self.sub_head = _mlp_head(feat_dim, cfg.subclass_hidden, cfg.num_classes, dropout)
+            self.bin_head = nn.Linear(feat_dim, cfg.num_binary_classes)  # auxiliary only
+        else:
+            raise ValueError(cfg.head)
+        self.head_kind = cfg.head
+
         self._init_weights()
 
+    # ------------------------------------------------------------------
     def _init_weights(self):
         for m in self.modules():
-            if isinstance(m, nn.Linear):
+            if isinstance(m, nn.Linear) and not isinstance(m, nn.LayerNorm):
                 nn.init.trunc_normal_(m.weight, std=0.02)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
-            elif isinstance(m, (nn.LayerNorm, nn.GroupNorm, nn.BatchNorm2d)):
+            elif isinstance(m, (nn.LayerNorm, nn.BatchNorm2d, nn.GroupNorm)):
                 nn.init.zeros_(m.bias)
                 nn.init.ones_(m.weight)
             elif isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
 
-    def forward_features(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+    # ------------------------------------------------------------------
+    def feature_extractor(self, x: torch.Tensor) -> torch.Tensor:
         f_stem, f_s1, f_s2 = self.backbone(x)
-        x = self.proj(f_s2) + self.s1_down(self.s1_proj(f_s1))  # FPN skip
-
-        pe = F.interpolate(self.pos_embed, size=x.shape[-2:],
-                           mode="bilinear", align_corners=False)
-        x = x + pe
-        B, C, H, W = x.shape
-        tokens = x.flatten(2).transpose(1, 2)
-        tokens = self.ssm_blocks(tokens)
-        return tokens, (H, W)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        tokens, _ = self.forward_features(x)
-        pooled = self.pool(self.norm(tokens))
-        if self.return_features:
-            return pooled
-        return self.head(self.dropout(pooled))
-
-    @torch.no_grad()
-    def extract_ood_features(self, x: torch.Tensor) -> dict:
-        """Extract multi-layer features for OOD detection.
-
-        Runs the full forward pass while collecting intermediate
-        representations from each CDSF block: gate weights, per-direction
-        scan outputs, and layer-wise pooled features.
-
-        Returns dict with:
-            "pooled": [B, dim] — standard GeM-pooled features
-            "logits": [B, num_classes] — classification logits
-            "gate_stats": [B, n_layers * n_dirs] — mean gate per direction per layer
-            "gate_entropy": [B, n_layers] — Shannon entropy of gate weights per layer
-            "layer_pools": [B, n_layers * dim] — GeM pool of each layer's fused output
-            "ood_vector": [B, ood_dim] — concatenated OOD feature vector
-        """
-        # Backbone + FPN
-        f_stem, f_s1, f_s2 = self.backbone(x)
-        feat = self.proj(f_s2) + self.s1_down(self.s1_proj(f_s1))
-        pe = F.interpolate(self.pos_embed, size=feat.shape[-2:],
-                           mode="bilinear", align_corners=False)
-        feat = feat + pe
+        feat = self.proj(f_s2)
+        if self.s1_proj is not None:
+            f_skip = self.s1_down(self.s1_proj(f_s1))
+            # Align spatial dims if needed
+            if f_skip.shape[-2:] != feat.shape[-2:]:
+                f_skip = F.adaptive_avg_pool2d(f_skip, feat.shape[-2:])
+            feat = feat + f_skip
+        if self.pos_embed is not None:
+            pe = F.interpolate(self.pos_embed, size=feat.shape[-2:],
+                               mode="bilinear", align_corners=False)
+            feat = feat + pe
         B, C, H, W = feat.shape
-        tokens = feat.flatten(2).transpose(1, 2)
+        return feat.flatten(2).transpose(1, 2)  # [B, L, D]
 
-        # Pass through CDSF blocks with intermediates
-        all_gates = []
-        all_layer_pools = []
-        for block in self.ssm_blocks:
-            tokens, intermediates = block(tokens, return_intermediates=True)
-            gate_w = intermediates["gate_weights"]     # [B, L, n_dirs]
-            fused = intermediates["fused"]              # [B, L, D]
+    # ------------------------------------------------------------------
+    def forward_features(self, x: torch.Tensor, epoch: int = 0) -> torch.Tensor:
+        tokens = self.feature_extractor(x)
+        tokens = self.ssm(tokens, epoch=epoch)
+        return tokens
 
-            # Gate statistics: mean gate weight per direction
-            all_gates.append(gate_w.mean(dim=1))        # [B, n_dirs]
+    def forward(self, x: torch.Tensor, return_features: bool = False,
+                return_heads: bool = False, epoch: int = 0):
+        tokens = self.forward_features(x, epoch=epoch)
+        pooled = self.pool(self.norm(tokens))
+        if return_features:
+            return pooled
+        sub_logits = self.sub_head(self.dropout(pooled))
+        if return_heads:
+            bin_logits = self.bin_head(self.dropout(pooled))
+            return {
+                "sub_logits": sub_logits,
+                "binary_logits": bin_logits,
+                "pooled": pooled,
+            }
+        return sub_logits
 
-            # Layer-wise pooled features
-            layer_pool = self.pool(self.norm(fused))    # [B, dim]
-            all_layer_pools.append(layer_pool)
-
-        # Final pooled features + logits
-        final_pooled = self.pool(self.norm(tokens))     # [B, dim]
-        logits = self.head(final_pooled)                 # [B, num_classes]
-
-        # Gate stats: [B, n_layers * n_dirs]
-        gate_stats = torch.cat(all_gates, dim=1)
-
-        # Gate entropy per layer: H = -sum(p * log(p))
-        gate_entropies = []
-        for g in all_gates:
-            g_clamped = g.clamp(min=1e-7, max=1.0 - 1e-7)
-            entropy = -(g_clamped * torch.log(g_clamped)).sum(dim=-1)  # [B]
-            gate_entropies.append(entropy.unsqueeze(1))
-        gate_entropy = torch.cat(gate_entropies, dim=1)  # [B, n_layers]
-
-        # Layer pools: [B, n_layers * dim]
-        layer_pools = torch.cat(all_layer_pools, dim=1)
-
-        # Concatenated OOD vector
-        ood_vector = torch.cat([final_pooled, gate_stats, gate_entropy, layer_pools], dim=1)
-
-        return {
-            "pooled": final_pooled,
-            "logits": logits,
-            "gate_stats": gate_stats,
-            "gate_entropy": gate_entropy,
-            "layer_pools": layer_pools,
-            "ood_vector": ood_vector,
-        }
-
+    # ------------------------------------------------------------------
+    @torch.no_grad()
     def parameter_summary(self) -> str:
-        n_params = sum(p.numel() for p in self.parameters())
-        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        lines = [f"VimHybrid: {n_params/1e6:.3f}M total ({n_train/1e6:.3f}M trainable)"]
-        groups: OrderedDict[str, int] = OrderedDict()
-        for name, p in self.named_parameters():
-            g = name.split(".")[0]
+        n = sum(p.numel() for p in self.parameters())
+        n_tr = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        groups: "OrderedDict[str, int]" = OrderedDict()
+        for n_, p in self.named_parameters():
+            g = ".".join(n_.split(".")[:2])
             groups[g] = groups.get(g, 0) + p.numel()
-        for g, n in groups.items():
-            lines.append(f"  {g:18s} {n/1e3:8.1f}k")
+        lines = [f"VimHybrid: {n/1e6:.3f}M total ({n_tr/1e6:.3f}M trainable)"]
+        for g, v in sorted(groups.items(), key=lambda kv: -kv[1]):
+            lines.append(f"  {g:30s} {v/1e3:8.1f}k")
         return "\n".join(lines)
+

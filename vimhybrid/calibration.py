@@ -1,9 +1,9 @@
 """Threshold calibration and prediction utilities.
 
 Provides functions for:
-  - Calibrating the binary classification decision boundary (theta).
-  - Hierarchical prediction: binary gate -> subclass argmax.
-  - ModelEMA for exponential moving average of model weights.
+- Calibrating the binary classification decision boundary (theta).
+- Hierarchical prediction based on binary gated logit evaluation.
+- Model exponential moving average (EMA) implementation.
 """
 from __future__ import annotations
 
@@ -102,19 +102,3 @@ class ModelEMA:
         for ema_b, model_b in zip(self.module.buffers(), model.buffers()):
             ema_b.copy_(model_b)
 
-
-def compute_energy(logits: torch.Tensor, T: float = 1.0) -> torch.Tensor:
-    """Compute free energy score for OOD detection.
-
-    E(x) = -T * logsumexp(logits / T)
-
-    Lower energy indicates higher confidence (in-distribution).
-
-    Args:
-        logits: [B, C] raw model output.
-        T: Temperature parameter.
-
-    Returns:
-        [B] energy scores.
-    """
-    return -T * torch.logsumexp(logits / T, dim=-1)
